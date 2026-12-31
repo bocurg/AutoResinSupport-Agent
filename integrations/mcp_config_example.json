@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "mini-support": {
+      "command": "D:/path/to/mini-support/.venv/Scripts/python.exe",
+      "args": [
+        "D:/path/to/mini-support/scripts/mcp_server.py"
+      ],
+      "env": {
+        "MINI_SUPPORT_OUT_DIR": "D:/path/to/mini-support/outputs"
+      }
+    }
+  }
+}

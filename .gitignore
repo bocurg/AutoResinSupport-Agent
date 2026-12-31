@@ -1,0 +1,49 @@
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+
+# Local agent / collaboration / workspace artifacts
+.codex-bridge/
+outputs/
+data/
+reports/
+反馈图片/
+*.log
+
+# Internal early working drafts, research & legacy packaging scripts
+PLAN_V02.md
+SLA-AI-Support-Review-v0.1.md
+QUICKSTART_TESTER.md
+scripts/replay_v071.py
+scripts/replay_v072.py
+scripts/run_task2_baseline.py
+scripts/build_release_zip.py
+
+# 3D models, slicer projects & archives (never commit copyrighted meshes or large binaries)
+*.stl
+*.STL
+*.obj
+*.3mf
+*.chitubox
+*.lys
+*.ctb
+*.goo
+*.pwmx
+*.zip
+*.7z
+*.rar
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mini-support"
+version = "0.7.5"
+description = "Deterministic miniature SLA/MSLA support engine with 3D Warren truss bracing, spherical orientation advisor, and native .chitubox export"
+readme = "README.md"
+license = {text = "LicenseRef-MITNC-1.0"}
+requires-python = ">=3.11"
+keywords = ["sla", "msla", "resin-printing", "3d-printing", "miniatures", "supports", "chitubox"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Manufacturing",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+dependencies = [
+  "msgpack>=1.0.8",
+  "numpy>=1.26",
+  "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mini_support = ["assets/*.bin", "assets/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

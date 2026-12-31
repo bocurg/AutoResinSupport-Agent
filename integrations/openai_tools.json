@@ -1,0 +1,250 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "inspect_model",
+      "description": "Inspect a local .stl model's triangle count and bounding box dimensions (mm).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "stl_path": {
+            "type": "string",
+            "description": "Absolute path to local .stl file"
+          }
+        },
+        "required": [
+          "stl_path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "recommend_orientation",
+      "description": "Run 2-stage spherical orientation analysis on a local .stl and return Top-K SLA release orientations (minimizing peak area, layer jump, islands, overhangs, suction cups), plus inverted recommendations.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "stl_path": {
+            "type": "string",
+            "description": "Absolute path to local .stl file"
+          },
+          "top_k": {
+            "type": "integer",
+            "default": 4,
+            "description": "Number of top angles to return"
+          },
+          "front_axis": {
+            "type": "string",
+            "default": "none",
+            "description": "Optional front-facing axis to keep pointing upward: +X, -X, +Y, -Y, +Z, -Z, or none"
+          },
+          "allow_invert": {
+            "type": "boolean",
+            "default": false,
+            "description": "Allow inverted (>70 deg) poses as top auto-selection (false by default)"
+          }
+        },
+        "required": [
+          "stl_path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "generate_supports",
+      "description": "Generate deterministic v0.7.5 A physics supports + 3D Warren truss bracing from a local .stl, run engineering audit, and write a native .chitubox project (blocked on audit FAIL unless allow_unanchored_islands=true).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "stl_path": {
+            "type": "string",
+            "description": "Absolute path to local .stl file"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "Thin",
+              "Standard"
+            ],
+            "default": "Thin"
+          },
+          "rx_deg": {
+            "type": "number",
+            "description": "Optional X rotation in degrees (auto-recommended if omitted)"
+          },
+          "ry_deg": {
+            "type": "number",
+            "description": "Optional Y rotation in degrees (auto-recommended if omitted)"
+          },
+          "z_lift_mm": {
+            "type": "number",
+            "default": 5.0,
+            "description": "Lift height above build plate in mm"
+          },
+          "front_axis": {
+            "type": "string",
+            "default": "none"
+          },
+          "allow_invert": {
+            "type": "boolean",
+            "default": false,
+            "description": "Allow auto-orientation to pick inverted poses (>70 deg)"
+          },
+          "allow_unanchored_islands": {
+            "type": "boolean",
+            "default": false,
+            "description": "Diagnostic override: export .chitubox even if engineering/island audit returns FAIL"
+          },
+          "out_dir": {
+            "type": "string",
+            "description": "Optional output folder (defaults to workspace outputs/)"
+          },
+          "tip_scale": {
+            "type": "number",
+            "default": 1.0,
+            "description": "Multiply all tip diameters (e.g. 0.85 thinner, 1.15 thicker)"
+          },
+          "spacing_scale": {
+            "type": "number",
+            "default": 1.0,
+            "description": "Multiply support spacing (>1.0 sparser, <1.0 denser)"
+          },
+          "pillar_scale": {
+            "type": "number",
+            "default": 1.0,
+            "description": "Multiply pillar diameters"
+          },
+          "heavy_tip_diam": {
+            "type": "number",
+            "description": "Explicit bottom heavy anchor tip diameter (mm)"
+          },
+          "body_tip_diam": {
+            "type": "number",
+            "description": "Explicit regular body tip diameter (mm)"
+          },
+          "thin_edge_tip_diam": {
+            "type": "number",
+            "description": "Explicit thin-edge tip diameter (mm)"
+          },
+          "enable_truss_bracing": {
+            "type": "boolean",
+            "default": true
+          },
+          "brace_diam_mm": {
+            "type": "number",
+            "description": "Cross-brace strut diameter in mm (default 0.56-0.62)"
+          },
+          "brace_z_step_mm": {
+            "type": "number",
+            "description": "Vertical spacing between brace bays in mm (larger = sparser)"
+          },
+          "brace_max_neighbors": {
+            "type": "integer",
+            "description": "Max truss neighbor pillars per pillar (1-4, default 2-3)"
+          }
+        },
+        "required": [
+          "stl_path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "adjust_last_supports",
+      "description": "Incrementally tweak the most recently generated .chitubox job (flip side, adjust angle, tip thickness, density, truss bracing, tier, or lift) and write a new versioned .chitubox file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "flip_rx": {
+            "type": "boolean",
+            "default": false,
+            "description": "Negate previous rx_deg (e.g. +30 -> -30 to swap visible/hidden face)"
+          },
+          "flip_ry": {
+            "type": "boolean",
+            "default": false,
+            "description": "Negate previous ry_deg"
+          },
+          "delta_rx": {
+            "type": "number",
+            "default": 0.0,
+            "description": "Add degrees to previous rx_deg"
+          },
+          "delta_ry": {
+            "type": "number",
+            "default": 0.0,
+            "description": "Add degrees to previous ry_deg"
+          },
+          "rx_deg": {
+            "type": "number",
+            "description": "Override exact rx_deg"
+          },
+          "ry_deg": {
+            "type": "number",
+            "description": "Override exact ry_deg"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "Thin",
+              "Standard"
+            ]
+          },
+          "z_lift_mm": {
+            "type": "number"
+          },
+          "tip_scale": {
+            "type": "number"
+          },
+          "spacing_scale": {
+            "type": "number"
+          },
+          "pillar_scale": {
+            "type": "number"
+          },
+          "heavy_tip_diam": {
+            "type": "number"
+          },
+          "body_tip_diam": {
+            "type": "number"
+          },
+          "thin_edge_tip_diam": {
+            "type": "number"
+          },
+          "enable_truss_bracing": {
+            "type": "boolean"
+          },
+          "brace_diam_mm": {
+            "type": "number"
+          },
+          "brace_z_step_mm": {
+            "type": "number"
+          },
+          "brace_max_neighbors": {
+            "type": "integer"
+          },
+          "allow_unanchored_islands": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "list_outputs",
+      "description": "List generated .chitubox projects and their metrics from this session.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  }
+]

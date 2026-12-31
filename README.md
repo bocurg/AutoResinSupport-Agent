@@ -2,7 +2,7 @@
 
 # AutoResinSupport-Agent
 
-**Deterministic physics-based SLA / MSLA auto-support engine for tabletop miniatures — with 3D Warren truss bracing, spherical orientation optimization, LLM natural-language control, engineering audits, and native `.chitubox` export.**
+**Deterministic physics-based SLA / MSLA auto-support engine for tabletop miniatures — with 3D Warren truss bracing, spherical orientation optimization, LLM natural-language control, engineering audits, and direct `.stl` / native `.chitubox` export.**
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -24,7 +24,7 @@
   - Convex apex seats (`apex_contact.py`), sloped-birth inboard footprints (`birth_footprint.py`), and explicit double-ended bent mini-bridges (`bridge_planner.py`, `contact_proof.py`).
   - Split `early_bearing_area` vs `mature_bearing_area` accounting so weak tip contacts (`apex`, shallow rescues, bridges) trigger targeted branch-local relay supports on sustained low-margin limbs and cantilevers without spamming already-stable regions (`relay.py`, `coverage_audit.py`).
 - **Planar Warren Truss Bracing**: Generates collision-checked inter-pillar Warren / X-bay trusses checked for XY edge crossings, pillar interferences, and model clearance, with clean break-off margins below the skin.
-- **Native `.chitubox` Binary Export**: Writes standalone native CHITUBOX support records with synced frustum geometry caches — open directly in CHITUBOX for inspection, raft tweaking, or slicing.
+- **Direct Supported `.stl` & Native `.chitubox` Export**: Exports ready-to-slice merged binary `.stl` files (usable in any resin slicer: Lychee, CHITUBOX, Anycubic Photon Workshop, Elegoo Satellite, PrusaSlicer, etc.) as well as standalone native `.chitubox` projects with editable support records and synced frustum caches.
 - **Natural-Language LLM Control**: Drive orientation, support generation, flipping, density/tip/truss tweaks via natural language through the built-in Local Web Chat Studio, Terminal CLI Chat, standard MCP Server, or OpenAI Function Calling — compatible with **DeepSeek, OpenAI GPT, Google Gemini, Qwen, OpenRouter, local Ollama**, or any OpenAI-compatible API.
 
 ---

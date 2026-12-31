@@ -2,7 +2,7 @@
 
 # AutoResinSupport-Agent
 
-**面向微缩棋子的确定性物理 SLA / MSLA 自动支撑引擎 — 支持 3D Warren 桁架连杆、球面离型姿态优化、大模型自然语言操控、工程审计与原生 `.chitubox` 工程直出。**
+**面向微缩棋子的确定性物理 SLA / MSLA 自动支撑引擎 — 支持 3D Warren 桁架连杆、球面离型姿态优化、大模型自然语言操控、工程审计，支持直接输出带支撑 `.stl` 与原生 `.chitubox` 工程。**
 
 [English](./README.md) | **简体中文**
 
@@ -24,7 +24,7 @@
   - 支持凸尖/凸棱认证（`apex_contact.py`）、斜坡内移足迹认证（`birth_footprint.py`）与显式双端独立法向折桥（`bridge_planner.py`、`contact_proof.py`）。
   - 拆分 `early_bearing_area`（早期承载）与 `mature_bearing_area`（成熟承载），对起于极弱接触（`apex`、浅刺入救援、短桥）且持续低余量的细肢体/悬臂分支定点接力补强，避免在已稳固区域滥增废点（`relay.py`、`coverage_audit.py`）。
 - **平面 Warren 桁架连杆**：对柱间 Warren / 底部 X 型桁架执行 XY 交叉、柱体干涉与模型间隙检查，并在表皮下方预留易剥离断离区。
-- **原生 `.chitubox` 二进制直出**：写入带同步圆台几何缓存的 CHITUBOX 独立支撑记录，可直接拖入 CHITUBOX 查看、微调底筏或切片。
+- **直接输出带支撑 `.stl` 与原生 `.chitubox`**：既可直接导出合并好的二进制带支撑 `.stl`（兼容任意光固化切片软件：Lychee、CHITUBOX、Anycubic Photon Workshop、Elegoo Satellite、PrusaSlicer 等），也支持直出可二次编辑的原生 `.chitubox` 工程。
 - **大模型自然语言操控**：内置零依赖本地 Web 对话工作台、终端 AI 对话、标准 MCP Server 与 OpenAI Function Calling Schema，原生适配 **DeepSeek、OpenAI GPT、Google Gemini、通义千问 Qwen、OpenRouter、本地 Ollama** 及任意 OpenAI 兼容接口。
 
 ---

@@ -165,7 +165,7 @@ python scripts/cli_chat.py --provider ollama   # 本地运行，免 API Key
   - `orientation`：原始姿态基准与球面排名候选（含 `inverted_recommendations`）。
 - 批量 CLI 运行另输出 `batch_*_summary.json`。
 
-> **零静默漏岛原则**：只要 `support_report.island_audit.passed` 为 `false` 或 `support_report.engineering_audit.status == "FAIL"`，**全部入口（CLI、Web、终端对话、MCP）**均默认只写诊断 `.report.json` 并阻止导出 `.chitubox`，除非显式开启 `allow_unanchored_islands` 诊断开关。
+> **零静默漏岛原则**：只要 `support_report.island_audit.passed` 为 `false` 或 `support_report.engineering_audit.status == "FAIL"`，**全部入口**（CLI、Web、终端对话、MCP）均默认只写诊断 `.report.json` 并阻止导出 `.chitubox`，除非显式开启 `allow_unanchored_islands` 诊断开关。
 
 ---
 

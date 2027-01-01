@@ -127,15 +127,22 @@ def contact_policy(face, point, role, surfaces, cfg, *, reason="", nz=0., thickn
         return ContactPolicy(face, "protected", .18, .012, .020)
     if surfaces.user_sacrificial is not None and surfaces.user_sacrificial[face]:
         inset = float(surfaces.sacrificial_inset(face, point))
-        if role not in ("rod", "thin_edge", "blade_birth", "blade_seam") and nz <= -.70:
-            grades = ((.38, .050), (.30, .040), (.24, .030))
+        prot_dist = float(surfaces.protected_distance(point))
+        if role not in ("rod", "thin_edge", "blade_birth", "blade_seam") and nz <= -.50:
+            grades = ((.38, .050), (.30, .040), (.24, .030), (.22, .026))
             if cfg.sacrificial_strength == "strong":
                 grades = ((.42, .075), *grades)
             for diameter, depth in grades:
-                if inset >= diameter/2+.05 and (thickness or 0.) >= 3*diameter:
-                    return ContactPolicy(face, "sacrificial", diameter, depth, depth+.008, inset)
-        # Do not inherit native SOLE/MATING heavy upgrades at a painted rim.
-        return ContactPolicy(face, "rim", .18, .016, .028, inset)
+                min_thick = 2.0 * diameter if diameter <= .22 else 3.0 * diameter
+                min_inset = diameter / 2 + (.03 if diameter <= .22 else .05)
+                if inset >= min_inset and prot_dist >= diameter / 2 + .05 and (thickness or 0.) >= min_thick:
+                    return ContactPolicy(face, "sacrificial", diameter, depth, depth + .008, inset)
+        # Strictly guard against bleeding into adjacent user_protected faces;
+        # otherwise never downgrade a user-painted sacrificial face below native policy.
+        has_prot = surfaces.user_protected is not None and bool(np.any(surfaces.user_protected))
+        if has_prot and (prot_dist < .14 or inset < .17):
+            return ContactPolicy(face, "rim", .18, .016, .028, inset)
+        return ContactPolicy(face, "native", inset=inset)
     return ContactPolicy(face, "native")
 
 
@@ -4694,10 +4701,11 @@ def generate_deterministic_supports(
 
     if face_mask is not None and np.any(surfaces.user_sacrificial):
         marked, normals = _downsample_downward_candidates(
-            engine, -.35, .25, face_filter=surfaces.user_sacrificial)
+            engine, -.45, .22 if cfg.epic_scale else .25, face_filter=surfaces.user_sacrificial)
+        sac_spacing = .75 if cfg.epic_scale else .90
         for i in np.argsort(marked[:,2], kind="stable"):
             pt, n = marked[i], normals[i]
-            if _too_close(pt, .90):
+            if _too_close(pt, sac_spacing):
                 continue
             li,key = _point_to_component_key(pt, stack)
             if key is None or key in excluded_keys or resolve_policy(pt,n,"hidden_anchor").kind != "sacrificial":

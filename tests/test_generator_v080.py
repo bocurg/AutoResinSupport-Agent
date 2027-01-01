@@ -107,6 +107,14 @@ def test_painted_rim_and_hard_veto():
         assert p.contact_policy(face,t[face].mean(0),"island",m,cfg,reason="INTERNAL").kind=="blocked"
     _,_,r = generate(t,cfg,mask)
     assert all(c["valid"] for c in r["engineering_audit"]["mask_contacts"])
+    # Without any protected faces, a sacrificial edge must never downgrade below native,
+    # and a tilted small sacrificial face (nz=-0.55, thick=0.50mm) gets the 0.22mm tier.
+    mask_only_sac = FaceMask("a"*64, decode_rle([[0,1]],12), np.zeros(12, bool))
+    m2 = classify_surfaces(t,t,precise=True,face_mask=mask_only_sac)
+    assert p.contact_policy(0, np.array([0.,0.,-1.]), "island", m2, cfg, nz=-1, thickness=2).kind == "native"
+    mid = t[0].mean(0)
+    pol_small = p.contact_policy(0, mid, "hidden_anchor", m2, cfg, nz=-0.55, thickness=0.50)
+    assert pol_small.kind == "sacrificial" and pol_small.diameter == pytest.approx(0.22)
 
 
 @pytest.mark.parametrize("width,height,flare", [(3.5,.55,1.),(1.5,1.,1.4)], ids=["hatch","head"])

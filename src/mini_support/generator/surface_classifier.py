@@ -22,11 +22,17 @@ class SurfaceMap:
     user_sacrificial: np.ndarray | None = None
     user_protected: np.ndarray | None = None
     sacrificial_rim: tuple | None = None
+    protected_rim: tuple | None = None
 
     def sacrificial_inset(self, face, point):
         if self.user_sacrificial is None or not self.user_sacrificial[face]:
             return 0.
         return np.inf if self.sacrificial_rim is None else self._distance(self.sacrificial_rim, point)
+
+    def protected_distance(self, point):
+        if self.user_protected is None or not np.any(self.user_protected):
+            return np.inf
+        return 0. if self.protected_rim is None else self._distance(self.protected_rim, point)
 
     def inset(self, face, point):
         return self._distance(self.boundaries.get(face), point)
@@ -369,6 +375,15 @@ def classify_surfaces(triangles, raw_triangles=None, *, engine=None, stack=None,
             lines = e.tris[ix//3, (ix+[0, 1])%3]
             half = .5*np.linalg.norm(lines[:, 1]-lines[:, 0], axis=1).max()
             result.sacrificial_rim = lines, cKDTree(lines.mean(1)), half
+        if np.any(result.user_protected):
+            p_rim = np.repeat(result.user_protected, 3)
+            p_shared = result.user_protected[a//3] & result.user_protected[b//3]
+            p_rim[a[p_shared]] = p_rim[b[p_shared]] = False
+            pix = np.flatnonzero(p_rim)[:, None]
+            if len(pix):
+                plines = e.tris[pix//3, (pix+[0, 1])%3]
+                phalf = .5*np.linalg.norm(plines[:, 1]-plines[:, 0], axis=1).max()
+                result.protected_rim = plines, cKDTree(plines.mean(1)), phalf
     return _boundaries(result, e, a, b)
 
 

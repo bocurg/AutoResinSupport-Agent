@@ -56,13 +56,40 @@
     "type": "function",
     "function": {
       "name": "generate_supports",
-      "description": "Generate deterministic v0.7.5 A physics supports + 3D Warren truss bracing from a local .stl, run engineering audit, and write a native .chitubox project (blocked on audit FAIL unless allow_unanchored_islands=true).",
+      "description": "Generate deterministic v0.8.0 A physics supports + 3D Warren truss bracing from a local .stl, run engineering audit, and write a native .chitubox project (blocked on audit FAIL unless allow_unanchored_islands=true).",
       "parameters": {
         "type": "object",
         "properties": {
           "stl_path": {
             "type": "string",
             "description": "Absolute path to local .stl file"
+          },
+          "face_mask_path": {
+            "type": "string",
+            "description": "Local .face_mask.json for this exact STL"
+          },
+          "sacrificial_strength": {
+            "type": "string",
+            "enum": [
+              "medium",
+              "strong"
+            ]
+          },
+          "epic_scale": {
+            "type": "boolean",
+            "description": "Omit to detect miniature scale automatically"
+          },
+          "on_plate": {
+            "type": "boolean",
+            "description": "Place directly on the build plate"
+          },
+          "sparse": {
+            "type": "boolean",
+            "description": "Increase optional spacing only"
+          },
+          "export_stl": {
+            "type": "boolean",
+            "description": "Also export the supported STL"
           },
           "tier": {
             "type": "string",
@@ -92,7 +119,7 @@
           "allow_invert": {
             "type": "boolean",
             "default": false,
-            "description": "Allow auto-orientation to pick inverted poses (>70 deg)"
+            "description": "Legacy option. Only explicit manual angles permit inversion in v0.8.0."
           },
           "allow_unanchored_islands": {
             "type": "boolean",
@@ -161,6 +188,10 @@
       "parameters": {
         "type": "object",
         "properties": {
+          "stl_path": {
+            "type": "string",
+            "description": "Revalidate the previous mask on a new STL"
+          },
           "flip_rx": {
             "type": "boolean",
             "default": false,
@@ -188,6 +219,33 @@
           "ry_deg": {
             "type": "number",
             "description": "Override exact ry_deg"
+          },
+          "face_mask_path": {
+            "type": "string",
+            "description": "Local .face_mask.json for this exact STL"
+          },
+          "sacrificial_strength": {
+            "type": "string",
+            "enum": [
+              "medium",
+              "strong"
+            ]
+          },
+          "epic_scale": {
+            "type": "boolean",
+            "description": "Omit to detect miniature scale automatically"
+          },
+          "on_plate": {
+            "type": "boolean",
+            "description": "Place directly on the build plate"
+          },
+          "sparse": {
+            "type": "boolean",
+            "description": "Increase optional spacing only"
+          },
+          "export_stl": {
+            "type": "boolean",
+            "description": "Also export the supported STL"
           },
           "tier": {
             "type": "string",

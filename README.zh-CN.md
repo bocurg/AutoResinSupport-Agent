@@ -2,30 +2,45 @@
 
 # AutoResinSupport-Agent
 
-**面向微缩棋子的确定性物理 SLA / MSLA 自动支撑引擎 — 支持 3D Warren 桁架连杆、球面离型姿态优化、大模型自然语言操控、工程审计，支持直接输出带支撑 `.stl` 与原生 `.chitubox` 工程。**
+**面向微缩棋子的确定性物理 SLA / MSLA 自动支撑引擎 — 内置离线 3D 牺牲面/保护面选面工具、3D Warren 桁架连杆、球面离型姿态优化、大模型自然语言操控与工程审计，支持直接输出带支撑 `.stl` 与原生 `.chitubox` 工程。**
 
 [English](./README.md) | **简体中文**
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-orange.svg)](./LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](./pyproject.toml)
-[![Version](https://img.shields.io/badge/Engine-v0.7.5-green.svg)](./pyproject.toml)
+[![Version](https://img.shields.io/badge/Engine-v0.8.0-green.svg)](./pyproject.toml)
 
 </div>
+
+---
+
+## v0.8.0 新增亮点
+
+- **离线 3D 牺牲面 / 保护面选面工具**（`start_face_painter.bat` / `scripts/face_painter.py` / `/face-painter`）：
+  - 零外部 CDN 的纯本地 WebGL2 3D 视口，Web Worker 后台构建邻接图与 BVH 拾取，严格保持原始 STL 三角面序不重排、不删退化面。
+  - **双模式选面交互**：**智能选面**（点一下按折痕夹角 `5°–65°` 泛洪扩选整块平面/底面/拼接面）+ **球形画笔涂抹**（笔刷半径可调，默认开启「仅涂可见正向面」遮挡检测，绝不穿透薄壳），支持橡皮擦与 `Ctrl+Z` / `Ctrl+Y` 撤销重做。
+  - **牺牲面 + 保护面互斥标记**：标为 **牺牲面（红/橙）** 的区域放开更密更重支撑（`medium` 默认 `0.22–0.38 mm`，`strong` 强力档可达 `0.42 mm / 0.075 mm` 入深）；标为 **保护面（青/蓝）** 的精细正面严格封顶尖端 `≤ 0.18 mm`、禁止重锚与粗尖升级，同时孤岛必需时仍保留细尖以免漏岛。
+  - **旁侧 `.face_mask.json` + 整夹连刷 + 一键批量**：点 **「存到模型旁」** 或 **「保存并下一个 ▶」** 直接将 `<模型名>.face_mask.json` 写到原 STL 旁边（Windows 原生文件/文件夹选择框，不再复制临时副本）；重新打开自动恢复选面；网页与 CLI（`--v080-mode A`）批量处理时自动读取每个模型旁的选面文件。
+  - **中 / 英文双语界面**：3D 选面页与主工作台右上角一键切换 `EN` / `中文` 并跨页同步。
+- **`v0.8.0 A` 可靠性优先支撑引擎**：
+  - **真实打印层起印承载证明 + 安全阶梯入深**：关键直接起印强制经过 `seat_area()` 真实接触面积证明，原位不可证时自动搜索同分支邻近厚实落点，并在不穿薄壳上限内按 `0.026 → 0.012 mm` 阶梯试探。
+  - **小件起印多点锚定 & 装甲连续起印刃**：为小跨度/小截面零件（如舱盖、头雕）提供独立小起印分支与局部间距加密；新增连续起印刃覆盖检查与短柱多高度合法桁架连杆。
+  - **Epic 超微缩三维解耦（`epic_scale` / `on_plate` / `sparse`）**：将 `0.03/0.04 mm` 精细分析、贴板接板与可选稀疏减量（默认关闭）拆为独立维度；淘汰易脱尖的 `0.15 mm` 常规承载尖端，收紧 `self_carrying` 宿主证明，新增细杆 Z 向邻层搜索（`rod_gaps`）与反向柱廊联合搜索（`corridor_search.py`）。
 
 ---
 
 ## 核心特性
 
 - **极轻纯 Python 几何内核**：核心仅依赖 `numpy`、`scipy` 和 `msgpack`，无需安装 FreeCAD、Blender 或外部切片器 CLI。
-- **两阶段球面姿态优化器**（`orientation_advisor.py`）：综合评估峰值截面积、层间面积突变、孤岛数量、下倾悬垂面积、吸盘风险与可选正面保护；报告输出含翻面（`> 90°`）在内的完整球面排名，自动落位默认保持正置（`≤ 70°`），可按需手动指定或开启。
+- **两阶段球面姿态优化器**（`orientation_advisor.py`）：综合评估峰值截面积、层间面积突变、孤岛数量、下倾悬垂面积、吸盘风险与可选正面保护；自动选姿保持正置（`R[2,2] >= 0`），同时支持人工手动指定任意角度（`--rx` / `--ry`）。
 - **精细孤岛检测与零静默漏岛审计**：以 `0.03 mm` 打印层为目标，结合自适应体切片与连续网格 Morse 极小值分析，并在路由后强制执行孤岛与工程审计（`PASS` / `REVIEW` / `FAIL`）。
-- **表面分级与双档工艺**（`Thin` / `Standard`）：自动区分 `SOLE`（底面）、`MATING`（拼接面）、`HIDDEN`（隐藏面）、`VISIBLE`（可见面）与 `PROTECTED`（保护面），重锚点集中在隐藏厚实面，常规可见面目标保持 `0.15–0.18 mm` 细针尖（仅对经审计的承重/细杆/关键位允许例外）。
-- **真实接触认证与分支级接力补强（`v0.7.5 A`）**：
-  - 支持凸尖/凸棱认证（`apex_contact.py`）、斜坡内移足迹认证（`birth_footprint.py`）与显式双端独立法向折桥（`bridge_planner.py`、`contact_proof.py`）。
-  - 拆分 `early_bearing_area`（早期承载）与 `mature_bearing_area`（成熟承载），对起于极弱接触（`apex`、浅刺入救援、短桥）且持续低余量的细肢体/悬臂分支定点接力补强，避免在已稳固区域滥增废点（`relay.py`、`coverage_audit.py`）。
-- **平面 Warren 桁架连杆**：对柱间 Warren / 底部 X 型桁架执行 XY 交叉、柱体干涉与模型间隙检查，并在表皮下方预留易剥离断离区。
-- **直接输出带支撑 `.stl` 与原生 `.chitubox`**：既可直接导出合并好的二进制带支撑 `.stl`（兼容任意光固化切片软件：Lychee、CHITUBOX、Anycubic Photon Workshop、Elegoo Satellite、PrusaSlicer 等），也支持直出可二次编辑的原生 `.chitubox` 工程。
-- **大模型自然语言操控**：内置零依赖本地 Web 对话工作台、终端 AI 对话、标准 MCP Server 与 OpenAI Function Calling Schema，原生适配 **DeepSeek、OpenAI GPT、Google Gemini、通义千问 Qwen、OpenRouter、本地 Ollama** 及任意 OpenAI 兼容接口。
+- **自动表面分级 + 用户选面掩码 + 双档工艺**（`Thin` / `Standard`）：通过统一 `contact_policy` 在每个最终落点上综合执行自动表面分类（`SOLE` / `MATING` / `HIDDEN` / `VISIBLE` / `PROTECTED`）与用户手绘牺牲面/保护面策略。
+- **接触认证、柱廊搜索与分支接力补强**：
+  - 集成凸尖/凸棱认证（`apex_contact.py`）、斜坡内移足迹认证（`birth_footprint.py`）、起印平面搜索（`birth_plane.py`）、反向柱廊搜索（`corridor_search.py`）与显式双端折桥（`bridge_planner.py`、`contact_proof.py`）。
+  - 拆分 `early_bearing_area` 与 `mature_bearing_area`，对弱接触起印分支做定点接力补强（`relay.py`、`coverage_audit.py`）。
+- **平面 Warren 桁架连杆**：对柱间 Warren / 底部 X 型桁架及短柱多高度连杆执行 XY 交叉、柱体干涉与模型间隙检查。
+- **直接输出带支撑 `.stl` 与原生 `.chitubox`**：既可直接导出合并好的二进制带支撑 `.stl`（兼容 Lychee、CHITUBOX、Anycubic Photon Workshop、Elegoo Satellite、PrusaSlicer 等任意光固化切片器），也支持直出可二次编辑的原生 `.chitubox` 工程。
+- **大模型自然语言操控**：内置离线 Web 工作台、终端 AI 对话、标准 MCP Server 与 OpenAI Function Calling Schema，原生适配 **DeepSeek、OpenAI GPT、Google Gemini、通义千问 Qwen、OpenRouter、本地 Ollama** 及任意 OpenAI 兼容接口。
 
 ---
 
@@ -50,71 +65,88 @@ Windows 用户也可以直接双击运行 `install_windows.bat`（自动创建 `
 
 ---
 
-## 快速上手（命令行 CLI）
+## 离线 3D 选面工具与整夹批量工作流
 
-### 1. 自动推荐姿态并生成支撑（推荐 `v0.7.5 A`）
+启动纯离线 3D 选面工具（零外部依赖，全本地运行）：
 
 ```bash
-# 单个 STL（Thin 档，推荐用于 28-32 mm 微缩棋子）
+python scripts/face_painter.py
+# Windows 直接双击 start_face_painter.bat，自动打开 http://127.0.0.1:8765/face-painter
+```
+
+### 推荐整盘棋子批量操作流程
+1. 点 **「打开文件夹」**（或 **「打开 STL」** / 直接粘贴本地文件夹路径），顶部自动出现该目录下全部 STL 的切换队列（标注 `✓ 已选面` / `○ 未选面`）。
+2. 用 **智能选面**（点一下按折痕夹角选中整块拼接面/底面/背面）或 **画笔**（涂抹曲面）标记 **牺牲面（红/橙）** 与 **保护面（青/蓝）**。
+3. 点 **「保存并下一个 ▶」**（或 **「存到模型旁」**），直接把 `<模型名>.face_mask.json` 保存到每个 STL 旁边。选面与朝向完全独立，任意旋转姿态下均 1:1 生效。
+4. 全部刷完后，直接在界面点 **「批量处理当前文件夹」**（或运行下方 CLI 批量命令），引擎自动读取每个模型旁的 `.face_mask.json`，批量产出 `.chitubox` 和带支撑 `.stl`。
+
+---
+
+## 快速上手（命令行 CLI）
+
+### 1. 自动推荐姿态并生成支撑（推荐 `v0.8.0 A`）
+
+```bash
+# 单个 STL（Thin 档，微缩棋子推荐默认）
 python scripts/auto_support_stl.py \
   --in path/to/miniature.stl \
   --out-dir outputs \
-  --v075-mode A \
+  --v080-mode A \
   --tier Thin
 
-# 批量处理整个文件夹的 STL
+# 批量处理整个文件夹的 STL（自动识别每个模型旁的 <模型名>.face_mask.json！）
 python scripts/auto_support_stl.py \
   --in path/to/stl_folder \
   --out-dir outputs \
-  --v075-mode A \
+  --v080-mode A \
   --tier Thin
 ```
 
 ### 2. 常用 CLI 参数
 
 ```bash
-# 手动指定姿态（例如将多足生物翻成背部朝下打印）
+# 显式指定选面文件 + 强力牺牲面重锚（最高 0.42 mm / 0.075 mm 入深）
 python scripts/auto_support_stl.py \
   --in path/to/model.stl --out-dir outputs \
-  --v075-mode A --rx 180 --ry 0
+  --v080-mode A --face-mask path/to/model.face_mask.json --sacrificial-strength strong
+
+# 手动指定姿态（例如把舱盖/车体倾斜，让手绘牺牲底面朝下）
+python scripts/auto_support_stl.py \
+  --in path/to/model.stl --out-dir outputs \
+  --v080-mode A --rx 48 --ry 0
 
 # 保护模型正面（注意负轴参数必须用 `=` 连接！）
 python scripts/auto_support_stl.py \
   --in path/to/hero.stl --out-dir outputs \
-  --v075-mode A --front-axis=-Y
+  --v080-mode A --front-axis=-Y
 
-# 底座直接贴板模式（如 Epic 级带底座超微缩件）
+# Epic 超微缩精细分析 / 底座直接贴板模式
 python scripts/auto_support_stl.py \
   --in path/to/epic_mini.stl --out-dir outputs \
-  --v075-mode A --on-plate
+  --v080-mode A --epic-scale --on-plate
 
-# 放宽默认 <=70° 正置上限，允许自动采纳大倾角/翻面（>90°）候选
+# 批量运行时忽略旁侧 .face_mask.json
 python scripts/auto_support_stl.py \
-  --in path/to/model.stl --out-dir outputs \
-  --v075-mode A --allow-invert
+  --in path/to/stl_folder --out-dir outputs \
+  --v080-mode A --no-sidecar-masks
 ```
 
 ---
 
 ## 大模型自然语言操控（LLM Agent）
 
-所有交互入口（`web_app.py`、`cli_chat.py`、`mcp_server.py`）统一调用确定性 **`v0.7.5 A`** 工具引擎（`src/mini_support/agent_tools.py`），并执行统一的 `PASS / REVIEW / FAIL` 审计拦截。
+所有交互入口（`web_app.py`、`face_painter.py`、`cli_chat.py`、`mcp_server.py`）统一调用确定性 **`v0.8.0 A`** 工具引擎（`src/mini_support/agent_tools.py`），并执行统一的 `PASS / REVIEW / FAIL` 审计拦截。
 
-### 1. 本地 Web 对话工作台（零额外依赖）
+### 1. 本地 Web 对话工作台（零额外依赖，支持 `EN` / `中文` 切换）
 
 ```bash
 python scripts/web_app.py
 # Windows 也可直接双击 start_web.bat，自动打开 http://127.0.0.1:8765
 ```
 
-- **离线免 Key 快捷操作**：支持一键算最优倾角、一键 `Thin`、一键 `Standard`、一键翻面重打，全程纯本地运行、零网络请求。
+- **离线免 Key 快捷操作**：一键打开 3D 选面工具、算最优倾角、一键 `Thin` / `Standard`、一键翻面重打、一键 **批量处理所在文件夹（自动应用旁侧 `.face_mask.json`）**，全程纯本地零网络请求。
 - **接入任意 OpenAI 兼容大模型**：内置 **DeepSeek**、**OpenAI GPT**、**Google Gemini**、**通义千问 Qwen**、**OpenRouter**、**本地 Ollama** 预设，也支持自定义 Base URL。
-- **自然语言指令示例**：
-  - *「帮我分析这个 STL 的最优离型角度，并用 Thin 档生成带 3D 桁架连杆的 .chitubox」*
-  - *「反面才是可见面，帮我翻过来重打一版，连杆再疏 30%」*
-  - *「支撑尖端再细 15%，抬高改到 6 mm」*
-  - *「这个件有点重，切 Standard 档，底部重锚加粗到 0.48 mm」*
-- **隐私与密钥隔离**：API Key 仅保存在当前浏览器页面内存中（不写入 `localStorage`），切换服务商时自动清空密钥并重置会话。联网对话时仅将聊天文本、模型路径与工具返回摘要发往所选服务商（绝不上传原始 `.stl` / `.chitubox` 二进制文件）。
+- **隐私与密钥隔离**：API Key 仅保存在当前浏览器页面内存中（不写入 `localStorage`），切换服务商时自动清空密钥并重置会话。联网对话时仅发送聊天文本、路径与摘要 JSON（绝不上传 `.stl` / `.chitubox` 二进制文件）。
 
 ### 2. 终端 AI 对话
 
@@ -147,32 +179,22 @@ python scripts/cli_chat.py --provider ollama   # 本地运行，免 API Key
 暴露的 5 个标准工具（同时提供 OpenAI Function Calling 描述文件 [`integrations/openai_tools.json`](./integrations/openai_tools.json) 与提示词 [`integrations/SYSTEM_PROMPT.md`](./integrations/SYSTEM_PROMPT.md)）：
 1. `inspect_model` — 检查 `.stl` 面数与三维包络尺寸
 2. `recommend_orientation` — 运行两阶段球面姿态推荐（含 `inverted_recommendations`）
-3. `generate_supports` — 运行 `v0.7.5 A` 引擎、执行工程审计并生成 `.chitubox`
-4. `adjust_last_supports` — 基于上次任务做增量翻面、调角度、调尖端粗细/间距/连杆/抬高，并输出新版本号文件
+3. `generate_supports` — 运行 `v0.8.0 A` 引擎（支持 `face_mask_path`、`sacrificial_strength`、`epic_scale`、`sparse`、`on_plate`）并导出 `.chitubox` / `.stl`
+4. `adjust_last_supports` — 基于上次任务做增量翻面、调角度、调尖端粗细/间距/连杆/抬高（自动保留已绑定选面并校验 STL 哈希）
 5. `list_outputs` — 查看本会话全部已生成工程与指标
 
 ---
 
 ## 输出文件与工程审计
 
-常规通过/复核场景下（CLI `--v075-mode A --tier Thin`），每个 STL 会输出：
+常规通过/复核场景下（CLI `--v080-mode A --tier Thin`），每个 STL 会输出：
 
-- `<stem>_thin_selective_dogleg_truss_v075A.chitubox`（贴板模式带 `_plate`）— 原生 CHITUBOX 工程。
-- `<stem>_thin_selective_dogleg_truss_v075A.stl` — 模型与支撑合并预览网格（可通过 `--no-export-stl` 关闭）。
-- `<stem>_thin_selective_dogleg_truss_v075A.report.json` — 确定性工程审计报告：
-  - `support_report.island_audit`：`passed`、`total_islands`、`raster_islands`、`fine_mesh_minima_added`、`anchored_to_plate`、`anchored_mini_bridge`、`unanchored_count`。
-  - `support_report.engineering_audit`：`status`（`PASS` / `REVIEW` / `FAIL`）、支臂/桁架统计、最小净隙、`island_diagnostics`、`branch_diagnostics` 与 `front_coverage`。
-  - `orientation`：原始姿态基准与球面排名候选（含 `inverted_recommendations`）。
-- 批量 CLI 运行另输出 `batch_*_summary.json`。
+- `<stem>_thin_selective_dogleg_truss_v080A.chitubox`（贴板模式带 `_plate`）— 原生 CHITUBOX 工程。
+- `<stem>_thin_selective_dogleg_truss_v080A.stl` — 模型与支撑合并预览网格（可通过 `--no-export-stl` 关闭）。
+- `<stem>_thin_selective_dogleg_truss_v080A.report.json` — 确定性工程审计报告（含 `island_audit`、`engineering_audit`、`mask_contacts`、`small_birth_windows`、`corridor_audit` 与 `orientation`）。
+- 批量 CLI / Web 运行另输出 `batch_*_summary.json`。
 
-> **零静默漏岛原则**：只要 `support_report.island_audit.passed` 为 `false` 或 `support_report.engineering_audit.status == "FAIL"`，**全部入口**（CLI、Web、终端对话、MCP）均默认只写诊断 `.report.json` 并阻止导出 `.chitubox`，除非显式开启 `allow_unanchored_islands` 诊断开关。
-
----
-
-## 适用范围与当前已知边界
-
-- **作者实机验证范围（MSLA 光固化，0.03 mm 层厚）**：28–40 mm 披风人形、细长武器/手臂、大体积机甲武器以及多足生物模型。
-- **实验性场景**：对于 6–10 mm 级别的 Epic 超微缩底座贴板件（`on_plate=True`），若底座正上方存在大面积重雕刻悬垂结构，在严格保持 `0.08 mm` 桥净隙、`0.28 mm` 根部净隙与 `10°` 可见面出射角约束下，上部细小浮雕孤岛仍可能触发 `FAIL`。此类极端场景建议取消贴板（`on_plate=False` 抬高倾角）或在 CHITUBOX 中人工微调补点。
+> **零静默漏岛原则**：只要 `support_report.island_audit.passed` 为 `false` 或 `support_report.engineering_audit.status == "FAIL"`，**全部入口**（CLI、Web、3D 选面页、终端对话、MCP）均默认只写诊断 `.report.json` 并阻止导出 `.chitubox`，除非显式开启 `allow_unanchored_islands` 诊断开关。
 
 ---
 
@@ -184,30 +206,34 @@ src/mini_support/
 ├── formats/        # 原生 .chitubox 读写器、.lys 只读解析器、STL 读写
 ├── geometry/       # 场景坐标变换与基础网格查询
 ├── analysis/       # 只读 .lys 解析与统计辅助模块
+├── web/            # 离线 WebGL2 3D 选面工具（index.html、painter.js、viewport.js、geometry.js、mesh-worker.js、service.py）
 ├── generator/      # 核心确定性支撑引擎：
-│   ├── config.py             # 版本冻结配置预设（v0.6 -> v0.7.5 A）
+│   ├── config.py             # 版本冻结配置预设（v0.6 -> v0.8.0 A）
+│   ├── face_mask.py          # 原始 STL RLE 牺牲面/保护面掩码协议与旁侧文件读写
 │   ├── orientation_advisor.py# 两阶段球面离型姿态优化器
 │   ├── epic.py               # 微缩底座识别与贴板姿态约束
 │   ├── mesh_ops.py           # 三角面片 BVH、射线查询、切片与圆锥间隙检查
 │   ├── plate.py              # 构建平台上下文与底层相位几何
-│   ├── surface_classifier.py # 可见性 / 保护面 / 厚度分级
+│   ├── surface_classifier.py # 可见性 / 保护面 / 厚度与用户选面边界分级
 │   ├── self_carrying.py      # 微小孤岛自承重判据与宿主否决
 │   ├── birth_ring.py         # 扩张悬垂与刃部出生/接缝窗口
+│   ├── birth_plane.py        # 起印平面引导锚点搜索
+│   ├── corridor_search.py    # 反向柱廊联合搜索（v0.7.8+）
 │   ├── adaptive.py           # 承载窗口、折面判据与外露悬垂分级
 │   ├── apex_contact.py       # 凸尖/凸棱接触认证
 │   ├── birth_footprint.py    # 斜坡出生内移足迹认证
 │   ├── bridge_planner.py     # 显式双端直桥/折桥规划器
 │   ├── contact_proof.py      # 真实打印层接触面积与首层父连通认证
 │   ├── relay.py              # 早期/成熟承载核算与小分支接力补强
-│   ├── coverage_audit.py     # 同表面前缘覆盖与供给跌落审计
-│   ├── local_repair.py       # 事务式双支撑局部重排
+│   ├── coverage_audit.py     # 同表面前缘覆盖、连续起印刃与供给跌落审计
+│   ├── local_repair.py       # 事务式局部重排
 │   ├── structure.py          # 空间支撑索引、支臂与桁架碰撞规则
 │   └── pipeline.py           # 端到端确定性支撑生成主管线
-├── agent_tools.py  # 面向 Chat / Web / MCP 的 v0.7.5 A 工具会话
+├── agent_tools.py  # 面向 Chat / Web / 3D 选面 / MCP 的 v0.8.0 A 工具会话
 └── llm_client.py   # 零依赖 OpenAI 兼容工具调用客户端
-scripts/            # auto_support_stl.py、web_app.py、cli_chat.py、mcp_server.py 等
+scripts/            # auto_support_stl.py、face_painter.py、web_app.py、cli_chat.py、mcp_server.py
 integrations/       # OpenAI Tool Schema、系统提示词与 MCP 配置示例
-tests/              # 330+ 确定性单元与回归测试
+tests/              # 425+ 确定性单元与回归测试
 ```
 
 ---
@@ -224,4 +250,4 @@ pytest -q --tb=short
 
 ## 协议（License）
 
-本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)（`LicenseRef-MITNC-1.0`，Source-Available 源码可见协议）。
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)（`LicenseRef-MITNC-1.0`, Source-Available 源码可见协议）。

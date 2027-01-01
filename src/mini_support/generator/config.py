@@ -383,3 +383,158 @@ def build_v075_config(tier="Thin", mode="A", *, on_plate=False, epic=False) -> V
         raise ValueError("v0.7.5 only specifies variant A")
     base = build_v074_config(tier, mode, on_plate=on_plate, epic=epic)
     return replace(V075Config(**vars(base)), generator_version="0.7.5")
+
+
+@dataclass(frozen=True)
+class V076Config(V075Config):
+    """DEC-001 B. Independent switches for ablation against v0.7.5 A."""
+    enable_v076_search_expansion: bool = True
+    enable_v076_non_epic_explicit_bridge: bool = True
+    enable_v076_single_pin_repair: bool = True
+    enable_v076_shallow_measure: bool = True
+    experimental_short_rescue_tip: bool = False
+
+
+def build_v076_config(tier="Thin", mode="A", *, on_plate=False, epic=False) -> V076Config:
+    if mode != "A":
+        raise ValueError("v0.7.6 only specifies variant A")
+    base = build_v075_config(tier, mode, on_plate=on_plate, epic=epic)
+    return replace(V076Config(**vars(base)), generator_version="0.7.6")
+
+
+@dataclass(frozen=True)
+class V077Config(V076Config):
+    """DEC-002 C1. Independent birth-seat proof and search experiments."""
+    enable_positive_bevel_proof: bool = True
+    enable_birth_plane_guided_search: bool = True
+    enable_top_seat_cache: bool = True
+    bevel_min_dot_n: float = .20
+    bevel_min_projected_ratio: float = .65
+    bevel_max_low_dot_area_ratio: float = .25
+
+
+def build_v077_config(tier="Thin", mode="A", *, on_plate=False, epic=False) -> V077Config:
+    if mode != "A":
+        raise ValueError("v0.7.7 only specifies variant A")
+    base = build_v076_config(tier, mode, on_plate=on_plate, epic=epic)
+    return replace(V077Config(**vars(base)), generator_version="0.7.7")
+
+
+@dataclass(frozen=True)
+class V078Config(V077Config):
+    """DEC-001 (v078-c2a-corridor-review) Option B. Reverse column-corridor joint search."""
+    enable_v078_corridor_search: bool = True
+    enable_v078_corridor_multisite: bool = True
+    enable_v078_adaptive_column_map: bool = True
+    enable_v078_corridor_birth_ring: bool = False
+    enable_v078_corridor_blade_birth: bool = False
+    enable_v078_corridor_rod: bool = False
+    corridor_max_sites: int = 4
+    corridor_max_grid_points: int = 4096
+    corridor_max_xy_candidates: int = 24
+    corridor_max_axes: int = 8
+    corridor_max_lengths: int = 3
+    corridor_max_path_checks: int = 16
+    corridor_max_seat_checks: int = 4
+    corridor_model_path_budget: int = 384
+    corridor_model_seat_budget: int = 96
+
+
+def build_v078_config(tier="Thin", mode="A", *, on_plate=False, epic=False) -> V078Config:
+    if mode != "A":
+        raise ValueError("v0.7.8 only specifies variant A")
+    base = build_v077_config(tier, mode, on_plate=on_plate, epic=epic)
+    return replace(V078Config(**vars(base)), generator_version="0.7.8")
+
+
+@dataclass(frozen=True)
+class V079Config(V078Config):
+    """Epic small-scale sparse/lightweight rules + auto-on-plate + half-layer self-carrying fix."""
+    epic_sparse: bool = False
+    enable_v079_auto_on_plate: bool = True
+    enable_v079_half_layer_merge: bool = True
+    enable_v079_epic_vanishing_speck_filter: bool = True
+    epic_bridges_islands_only: bool = True
+    epic_sparse_span_mm: float = 18.0
+
+
+def build_v079_config(
+    tier="Thin",
+    mode="A",
+    *,
+    on_plate=False,
+    epic=False,
+    epic_sparse: bool | None = None,
+) -> V079Config:
+    if mode != "A":
+        raise ValueError("v0.7.9 only specifies variant A")
+    base = build_v078_config(tier, mode, on_plate=on_plate, epic=epic)
+    sparse = bool(epic if epic_sparse is None else epic_sparse)
+    cfg = replace(
+        V079Config(**vars(base)),
+        generator_version="0.7.9",
+        epic_sparse=sparse,
+    )
+    if sparse:
+        # Calibrated for 6-18 mm Epic-scale miniatures (10-30x lower peel force & mass than 32-75 mm statues):
+        # keep all true floating islands/limbs anchored while cutting over-dense stability/overhang/bridge clutter
+        # and scaling self-carrying host area from 4.0 mm^2 (hero torso) to 0.35 mm^2 (Epic limb/torso).
+        cfg = replace(
+            cfg,
+            area_capacity_k=0.020,
+            capacity_target=0.85,
+            front_span_mm=2.80,
+            visible_overhang_spacing_mm=3.60,
+            overhang_spacing_mm=3.20,
+            thin_edge_spacing_mm=2.40,
+            min_spacing_mm=1.20,
+            relay_budget=1,
+            self_carrying_min_host_area_mm2=0.15,
+            self_carrying_max_layers=3,
+            self_carrying_max_dz_mm=0.09,
+            self_carrying_max_area_mm2=0.06,
+            self_carrying_max_overhang_xy_mm=0.45,
+            self_carrying_min_overlap_ratio=0.75,
+        )
+    return cfg
+
+
+@dataclass(frozen=True)
+class V080Config(V078Config):
+    """DEC-001 A. Keep the v078 two-phase host proof even in sparse mode."""
+    epic_scale: bool = False
+    sparse: bool = False
+    sacrificial_strength: str = "medium"
+    enable_birth_seat_proof: bool = True
+    enable_small_birth_branches: bool = True
+    enable_continuous_birth_edges: bool = True
+    enable_short_column_braces: bool = True
+    enable_rod_z_search: bool = True
+    enable_half_layer_footprint: bool = True
+    small_birth_spacing_mm: float = .40
+    birth_edge_span_mm: float = 1.20
+    short_column_height_mm: float = 12.
+    birth_depths_mm: tuple = (.026, .024, .020, .016, .012)
+
+
+def build_v080_config(tier="Thin", mode="A", *, epic_scale=False, on_plate=False,
+                      sparse=False, sacrificial_strength="medium") -> V080Config:
+    if mode != "A":
+        raise ValueError("v0.8.0 only specifies variant A")
+    if sacrificial_strength not in ("medium", "strong"):
+        raise ValueError("Unknown sacrificial strength")
+    base = build_v078_config(tier, mode, on_plate=on_plate, epic=epic_scale)
+    cfg = replace(V080Config(**vars(base)), generator_version="0.8.0",
+                  epic_scale=epic_scale, sparse=sparse, sacrificial_strength=sacrificial_strength)
+    if epic_scale:
+        cfg = replace(cfg, area_capacity_k=.036, capacity_target=1.10, front_span_mm=1.70,
+                      visible_overhang_spacing_mm=2.10, overhang_spacing_mm=1.95,
+                      thin_edge_spacing_mm=1.35, min_spacing_mm=.90, relay_budget=2,
+                      self_carrying_min_host_area_mm2=.65, self_carrying_max_area_mm2=.035,
+                      self_carrying_max_overhang_xy_mm=.20)
+    if sparse:
+        # Only optional spacing changes. Never lower the required capacity or host proof.
+        cfg = replace(cfg, visible_overhang_spacing_mm=cfg.visible_overhang_spacing_mm*1.2,
+                      thin_edge_spacing_mm=cfg.thin_edge_spacing_mm*1.2,
+                      min_spacing_mm=cfg.min_spacing_mm*1.1)
+    return cfg

@@ -7,6 +7,8 @@ from scipy import ndimage
 from scipy.sparse.csgraph import shortest_path
 from scipy.spatial import cKDTree
 
+from .config import V079Config, V080Config
+
 PX = .025
 EPS = 1e-8
 CONNECT = np.ones((3, 3), dtype=bool)
@@ -75,6 +77,20 @@ def _window_faces(engine, isl, width, dz):
                  (engine.tri_max[faces, 1] >= origin[1])]
 
 
+def _new_footprint(patch, prev_labels):
+    """Only the unambiguous newly added pixels at the birth, never the whole host."""
+    added, _ = ndimage.label(patch & (prev_labels == 0), CONNECT)
+    c = len(added)//2
+    hits = np.unique(added[c-2:c+3, c-2:c+3])
+    hits = hits[hits > 0]
+    if len(hits) != 1:
+        return None
+    island = added == hits[0]
+    if island[[0,-1]].any() or island[:,[0,-1]].any():
+        return None
+    return island
+
+
 def _phase(engine, stack, isl, host_key, cfg, dz, phase, width, faces):
     n = round(width / PX)
     origin = isl.point[:2] - width/2
@@ -89,6 +105,69 @@ def _phase(engine, stack, isl, host_key, cfg, dz, phase, width, faces):
     peak = 0.
     overlap = 1.
     limit = min(cfg.self_carrying_max_layers, math.floor((cfg.self_carrying_max_dz_mm+EPS)/dz))
+    def _check_preexisting_merge(patch, host_key_local):
+        """Recognize a micro-speck already merged into a verified pre-existing host at i==0."""
+        prev_labels = labels_at(-1)
+        parents = np.unique(prev_labels[patch])
+        parents = parents[parents > 0]
+        if not len(parents):
+            return None
+        host = prev_labels == max(parents, key=lambda p: np.count_nonzero(prev_labels == p))
+        host_area = float(host.sum() * PX**2)
+        spec_peak = float(isl.area_mm2)
+        if strict_half:
+            if len(parents) != 1:
+                return None
+            added = _new_footprint(patch, prev_labels)
+            if added is None:
+                return None
+            spec_peak = max(spec_peak, float(added.sum()*PX**2))
+            if spec_peak > cfg.self_carrying_max_area_mm2 + EPS:
+                return None
+        required = max(cfg.self_carrying_min_host_area_mm2, spec_peak * cfg.self_carrying_min_host_ratio)
+        if host_area + EPS < required:
+            return None
+        if host_key_local is not None and not _match_host(stack, host_key_local, origin, host):
+            return None
+        # Verify the host has survived 4 pre-birth print layers just like normal self-carrying.
+        cur_host = host
+        for j in range(-2, -5, -1):
+            older = labels_at(j)
+            vals, cnts = np.unique(older[cur_host], return_counts=True)
+            nz = vals > 0
+            vals, cnts = vals[nz], cnts[nz]
+            if not len(vals):
+                return None
+            best_i = int(np.argmax(cnts))
+            if cnts[best_i] < 0.70 * int(np.count_nonzero(cur_host)):
+                return None
+            cur_host = older == int(vals[best_i])
+        if host_key_local is None:
+            host_key_local = _older_host(stack, isl.z, origin, host)
+            if host_key_local is None:
+                return None
+        # Measure distance from the island center to the pre-existing host boundary.
+        distances = ndimage.distance_transform_edt(~host)
+        c0 = n // 2
+        ov = float((distances[added].max() if strict_half else distances[c0, c0])*PX)
+        if ov > cfg.self_carrying_max_overhang_xy_mm + EPS:
+            return None
+        res = dict(
+            independent_layers=0,
+            merge_dz=round(max(0.5 * dz, phase * dz), 8),
+            max_pre_merge_area=round(spec_peak, 8),
+            host_area=round(host_area, 8),
+            min_overlap_ratio=1.0,
+            overhang_xy=round(ov, 8),
+            reason="eligible",
+        )
+        if cfg.enable_fine_minima_self_carrying:
+            res["birth_pixels"] = set(map(tuple, np.argwhere(added)-c0)) if strict_half else {(0, 0)}
+            res["host_key"] = host_key_local
+        return res
+
+    strict_half = isinstance(cfg, V080Config) and cfg.enable_half_layer_footprint
+    v079_half = isinstance(cfg, V079Config) and cfg.enable_v079_half_layer_merge
     for i in range(limit+1):
         labels = labels_at(i)
         if i:
@@ -107,6 +186,14 @@ def _phase(engine, stack, isl, host_key, cfg, dz, phase, width, faces):
         if not cid:
             return {"reason": "disconnected"}
         patch = labels == cid
+        if i == 0 and (v079_half or strict_half) and (phase > 0.0 or (isl.source == "raster" and isl.area_mm2 <= 0.0064)):
+            # At phase=0.5 (half a print layer up) or sub-0.0064 mm^2 1-4px raster specks,
+            # the speck may already be merged into the pre-existing body before layer 1.
+            if (patch[[0, -1]].any() or patch[:, [0, -1]].any()
+                    or float(patch.sum() * PX**2) > cfg.self_carrying_max_area_mm2 + EPS):
+                early_ok = _check_preexisting_merge(patch, host_key)
+                if early_ok is not None:
+                    return early_ok
         if i:
             # No dilation for either inter-layer tracking or merge detection.
             common = np.count_nonzero(previous & patch)
@@ -141,10 +228,17 @@ def _phase(engine, stack, isl, host_key, cfg, dz, phase, width, faces):
                         if not len(vals):
                             return dict(result, reason="host_age_or_ambiguity")
                         best_i = int(np.argmax(cnts))
-                        if cnts[best_i] < 0.70 * int(np.count_nonzero(host)):
-                            return dict(result, reason="host_age_or_ambiguity")
-                        parent = int(vals[best_i])
-                        host = older == parent
+                        host_px = int(np.count_nonzero(host))
+                        if cnts[best_i] < 0.70 * host_px:
+                            if (isinstance(cfg, V079Config) and cfg.epic_sparse
+                                    and int(cnts.sum()) >= 0.90 * host_px):
+                                # Two pre-existing Epic limbs joined into this torso (>=90% pre-existing solid).
+                                host = np.isin(older, vals)
+                            else:
+                                return dict(result, reason="host_age_or_ambiguity")
+                        else:
+                            parent = int(vals[best_i])
+                            host = older == parent
                     if j == -1 and host_key is None:
                         host_key = _older_host(stack, isl.z, origin, host)
                         if host_key is None:
@@ -261,7 +355,9 @@ def evaluate_self_carrying(engine, stack, islands, cfg, print_layer_mm):
             host = phases[0].get("host_key")
             if host not in roots or host != phases[1].get("host_key"):
                 reason = "host_mismatch"
-            elif not footprints[0].intersection(footprints[1]):
+            elif (not footprints[0].intersection(footprints[1])
+                  and not (isinstance(cfg, V079Config) and cfg.enable_v079_half_layer_merge
+                           and any(p.get("independent_layers") == 0 for p in phases))):
                 reason = "branch_mismatch"
         details.append(dict(island_id=isl.island_id, xyz=isl.point.tolist(), host_key=host,
                             host_root=roots.get(host), phases=phases, reason=reason, skipped=False,
@@ -276,9 +372,21 @@ def host_veto(detail, verified, margins, thickness, cfg):
     if key not in verified:
         return "unverified_host"
     cap,moment = margins.get(key,(0.,0.))
-    if cap < cfg.capacity_target or moment < 1.:
+    epic_micro = (
+        isinstance(cfg, V079Config)
+        and cfg.epic_sparse
+        and detail.get("max_pre_merge_area", math.inf) <= 0.035 + EPS
+        and max((p.get("merge_dz", 0.0) for p in detail["phases"]), default=0.0) <= cfg.self_carrying_max_dz_mm + EPS
+    )
+    cap_floor = 0.50 if epic_micro else cfg.capacity_target
+    if cap < cap_floor or moment < 1.:
         return "unstable_host"
     span = max((p.get("overhang_xy",0.) for p in detail["phases"]),default=0.)
+    if epic_micro:
+        lim = max(0.75 * thickness, 0.35) if thickness is not None else 0.25
+        if span > lim + EPS:
+            return "slender_tip"
+        return None
     if thickness is None or span > .75*thickness:
         return "slender_tip"
     return None

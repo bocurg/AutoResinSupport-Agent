@@ -7,18 +7,34 @@ from .birth_footprint import _adjacency, _connected, _tangent_walk
 from .structure import SupportIndex, members
 
 
-def relocations(engine, surfaces, neighbor, target, face_at, *, tight=False):
+def _walk_faces(engine, surfaces, neighbor, face_at):
     p,n = neighbor.point,neighbor.normal
     face = face_at(p,n)
     if face is None:
-        return
+        return set()
     ids = np.unique(engine._segment_candidates(p-.42,p+.42))
     allowed = {i for i in ids if surfaces.shell_id[i]==surfaces.shell_id[face]
                and surfaces.closed_faces[i] and surfaces.labels[i]!="PROTECTED"
                and engine.tri_normals[i]@n >= .96}
     if face not in allowed:
+        return set()
+    return _connected(face,_adjacency(engine,ids),allowed)
+
+
+def connected_birth(engine, surfaces, original, point, normal, face_at):
+    """Independently validate even sites obtained outside relocations()."""
+    faces = _walk_faces(engine, surfaces, original, face_at)
+    if face_at(point, normal) not in faces:
+        return False
+    return (np.array_equal(original.point, point) or
+            _tangent_walk(engine.tris[sorted(faces)], original.normal, original.point, point))
+
+
+def relocations(engine, surfaces, neighbor, target, face_at, *, tight=False):
+    p,n = neighbor.point,neighbor.normal
+    faces = _walk_faces(engine, surfaces, neighbor, face_at)
+    if not faces:
         return
-    faces = _connected(face,_adjacency(engine,ids),allowed)
     triangles = engine.tris[sorted(faces)]
     tangent = p-target.point
     tangent = tangent-n*(n@tangent)

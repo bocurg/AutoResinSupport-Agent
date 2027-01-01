@@ -3,10 +3,10 @@ from collections import defaultdict
 import math
 
 
-def rescue_sizes(ceiling, epic):
+def rescue_sizes(ceiling, epic, *, reliable=False):
     # Never carry a reduced diameter into a subsequent independent trial.
     return tuple(dict.fromkeys(min(ceiling, d) for d in
-                              ((.16, .15) if epic else (.16, .14))))
+                              (((.16,) if reliable else (.16, .15)) if epic else (.16, .14))))
 
 
 def rescue_depths(maximum):

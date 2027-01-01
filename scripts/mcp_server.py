@@ -79,7 +79,7 @@ def main() -> None:
             name = params.get("name", "")
             args = params.get("arguments") or {}
             try:
-                res = session.dispatch(name, args)
+                res = session.dispatch(name, args, current=True)
                 _write_msg({
                     "jsonrpc": "2.0",
                     "id": req_id,

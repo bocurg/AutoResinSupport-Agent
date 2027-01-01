@@ -2,6 +2,7 @@
 from collections import Counter,defaultdict
 import math
 import numpy as np
+from scipy.spatial import cKDTree
 
 from .birth_footprint import _adjacency, _tangent_walk
 
@@ -43,6 +44,80 @@ def same_front(p,n,branch,q,m,other):
     angle_term = math.sqrt(max(0.,(1-float(n@m))*.5))
     return (abs(chord@(n+m)) <= .20+.10*length*angle_term
             and max(abs(chord@n),abs(chord@m)) <= .10+1.15*length*angle_term)
+
+
+def project_birth_edge(engine, stack, info, min_span):
+    """Sample one unmerged elongated birth by casting from its actual first section."""
+    if info.parent_keys:
+        return []
+    rect = np.array(info.bbox_xy).reshape(2,2)
+    if np.linalg.norm(rect[1]-rect[0]) < min_span:
+        return []
+    px = stack["pixel_mm"]
+    origin = stack["origin_xy"]
+    lo = np.maximum(0, np.floor((rect[0]-origin)/px).astype(int)-1)
+    hi = np.ceil((rect[1]-origin)/px).astype(int)+2
+    labels = stack["layer_labels"][info.layer_idx][lo[1]:hi[1],lo[0]:hi[0]]
+    cells = np.argwhere(labels == info.label_id)
+    if len(cells)<3:
+        return []
+    xy = origin+(cells[:,::-1]+lo+.5)*px
+    centered = xy-xy.mean(axis=0)
+    _,_,axes = np.linalg.svd(centered, full_matrices=False)
+    along,across = (centered@axes.T).T
+    if np.ptp(along) < max(min_span, 3*np.ptp(across)):
+        return []
+    # Use real occupied pixels rather than interpolating over a slot in the lip.
+    bins = np.floor((along-along.min())/.18).astype(int)
+    sites = []
+    for cell in np.unique(bins):
+        ix = np.flatnonzero(bins==cell)
+        for i in ix[np.argsort(abs(across[ix]-np.median(across[ix])))]:
+            start = np.r_[xy[i],info.z]
+            hit = engine.ray_hit_face(start, [0.,0.,-1.], t_min=0., max_dist=stack["dz_mm"]+.0001)
+            if hit and engine.tri_normals[hit[1],2] <= -.35:
+                start[2] -= hit[0]
+                sites.append((float(along[i]),start,engine.tri_normals[hit[1]]))
+                break
+    return sites
+
+
+def continuous_birth_edges(candidates, lineage, shell_at, *, min_span=1.2):
+    """Ordered samples of connected, elongated lower lips on one emerging skin."""
+    if len(candidates) < 3:
+        return
+    xyz = np.array([c.point for c in candidates])
+    graph = [set() for _ in candidates]
+    branches = [lineage.get(c.comp_key) for c in candidates]
+    shells = [shell_at(c) for c in candidates]
+    for a,b in cKDTree(xyz).query_pairs(.66):
+        p,q = candidates[a],candidates[b]
+        if (shells[a] is None or shells[a] != shells[b] or abs(p.point[2]-q.point[2]) > .25
+                or not same_front(p.point,p.normal,branches[a],q.point,q.normal,branches[b])):
+            continue
+        graph[a].add(b)
+        graph[b].add(a)
+    seen = set()
+    for first in range(len(graph)):
+        if first in seen:
+            continue
+        group, todo = set(), {first}
+        while todo:
+            i = todo.pop()
+            group.add(i)
+            todo.update(graph[i]-group)
+        seen.update(group)
+        if len(group)<3:
+            continue
+        ids = sorted(group)
+        points = xyz[ids,:2]
+        centered = points-points.mean(axis=0)
+        _, _, axes = np.linalg.svd(centered, full_matrices=False)
+        along, across = (centered@axes.T).T
+        if np.ptp(along) < max(min_span, 2*np.ptp(across)):
+            continue
+        order = np.argsort(along,kind="stable")
+        yield [(float(along[i]),candidates[ids[i]]) for i in order]
 
 
 class RetryGrid:

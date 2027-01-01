@@ -649,7 +649,7 @@ class TriangleSoupEngine:
         return mask
 
     def analyze_layer_stack(
-        self, dz_mm: float = 0.12, pixel_mm: float = 0.12
+        self, dz_mm: float = 0.12, pixel_mm: float = 0.12, *, first_z: float | None = None
     ) -> dict[str, Any]:
         """Sweep Z bottom-up, labeling connected components, island births, and merge graph."""
         pad = pixel_mm * 3.0
@@ -658,7 +658,8 @@ class TriangleSoupEngine:
         nx = int(math.ceil(span_xy[0] / pixel_mm)) + 1
         ny = int(math.ceil(span_xy[1] / pixel_mm)) + 1
 
-        zs = np.arange(self.z_min + dz_mm * 0.5, self.z_max, dz_mm)
+        start = self.z_min + dz_mm * 0.5 if first_z is None else first_z
+        zs = np.arange(start, self.z_max, dz_mm)
         pixel_area = pixel_mm * pixel_mm
         struct8 = np.ones((3, 3), dtype=np.int32)
 
@@ -761,6 +762,7 @@ class TriangleSoupEngine:
 
         return {
             "zs": zs,
+            **({"origin_z": start - .5 * dz_mm} if first_z is not None else {}),
             "origin_xy": origin_xy,
             "pixel_mm": pixel_mm,
             "nx": nx,

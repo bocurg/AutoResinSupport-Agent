@@ -133,7 +133,7 @@ class ConversationalSupportAgent:
                 except json.JSONDecodeError:
                     args = {}
                 try:
-                    result = self.session.dispatch(name, args)
+                    result = self.session.dispatch(name, args, current=True)
                     ok = True
                 except Exception as exc:
                     result = {"error": f"{type(exc).__name__}: {exc}"}

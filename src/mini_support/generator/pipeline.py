@@ -12,10 +12,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from collections import Counter
-from . import adaptive, bridge_planner as bridges, local_repair
+from . import adaptive, bridge_planner as bridges, corridor_search, local_repair
 from .bridge_planner import BentBridge
-from .contact_proof import seat_area, first_layer_parent
-from .config import V074Config, V075Config
+from .birth_plane import guided_birth_sites
+from .contact_proof import TopSeatCache, seat_area, first_layer_parent, print_plane
+from .config import V074Config, V075Config, V076Config, V077Config, V078Config, V079Config, V080Config
+from .face_mask import FaceMask
+from .mesh_ops import frustum_intersections
+from ..formats.chitubox_writer import build_frustum_triangles
 from . import relay
 from .birth_ring import BIRTH_LAYERS, edge_windows, blade_windows, blade_shape, blade_ridge, blade_seam
 from .structure import standoff_bend_angle_deg, foundation_clear
@@ -27,7 +31,7 @@ from .mesh_ops import cone_clear, cone_clearance, max_cap_penetration_mm
 from .structure import (Member, SupportIndex, arm_audit, arm_valid, bridge_member, members,
                         pillar_clusters, free_spans, third_pillar, support_interferences, interference)
 from .self_carrying import evaluate_self_carrying, host_veto
-from .coverage_audit import FrontAudit, RetryGrid, branch_window, lineages
+from .coverage_audit import FrontAudit, RetryGrid, branch_window, lineages, continuous_birth_edges, same_front, project_birth_edge
 from .surface_classifier import classify_surfaces, contact_reason, contact_visibility
 import math
 import time
@@ -95,6 +99,45 @@ class SupportCandidate:
     micro: bool = False
     footprint: FootprintEvidence | None = None
     apex: ApexEvidence | None = None
+    primary_birth: bool = False
+    user_protected: bool = False
+    sacrificial: bool = False
+    limit_weak_credit: bool = False
+
+
+@dataclass(frozen=True)
+class ContactPolicy:
+    face_id: int | None
+    kind: str
+    diameter: float = math.inf
+    depth: float = math.inf
+    cap: float = math.inf
+    inset: float = 0.
+
+    def allows(self, diameter, depth):
+        return (self.kind != "blocked" and diameter <= self.diameter + 1e-8
+                and depth <= self.depth + 1e-8)
+
+
+def contact_policy(face, point, role, surfaces, cfg, *, reason="", nz=0., thickness=None):
+    """Resolve the user's limits only after native geometric vetoes."""
+    if face is None or reason or surfaces.labels[face] == "PROTECTED":
+        return ContactPolicy(face, "blocked", 0., 0., 0.)
+    if surfaces.user_protected is not None and surfaces.user_protected[face]:
+        return ContactPolicy(face, "protected", .18, .012, .020)
+    if surfaces.user_sacrificial is not None and surfaces.user_sacrificial[face]:
+        inset = float(surfaces.sacrificial_inset(face, point))
+        if role not in ("rod", "thin_edge", "blade_birth", "blade_seam") and nz <= -.70:
+            grades = ((.38, .050), (.30, .040), (.24, .030))
+            if cfg.sacrificial_strength == "strong":
+                grades = ((.42, .075), *grades)
+            for diameter, depth in grades:
+                if inset >= diameter/2+.05 and (thickness or 0.) >= 3*diameter:
+                    return ContactPolicy(face, "sacrificial", diameter, depth, depth+.008, inset)
+        # Do not inherit native SOLE/MATING heavy upgrades at a painted rim.
+        return ContactPolicy(face, "rim", .18, .016, .028, inset)
+    return ContactPolicy(face, "native")
+
 
 
 def _visible_exception(c):
@@ -125,6 +168,8 @@ def _contact_cfg(c, cfg):
 
 
 def _limit_tip(c, diameter, cfg):
+    if c.user_protected:
+        return min(.18, diameter)
     if cfg.adaptive and c.surface == "VISIBLE" and (c.critical_birth or c.load_critical):
         return min(diameter, adaptive.policy(c, cfg)[0])
     if c.role == "blade_seam":
@@ -173,10 +218,12 @@ def _downsample_downward_candidates(
     engine: TriangleSoupEngine,
     nz_threshold: float,
     voxel_mm: float = 0.35,
-    *, with_faces=False,
+    *, with_faces=False, face_filter=None,
 ) -> tuple:
     """Select one representative downward-facing surface point per spatial voxel."""
     mask = (engine.tri_normals[:, 2] <= nz_threshold) & (engine.tri_areas > 1e-6)
+    if face_filter is not None:
+        mask &= face_filter
     ids = np.nonzero(mask)[0]
     if len(ids) == 0:
         empty = np.empty((0, 3)), np.empty((0, 3))
@@ -414,11 +461,35 @@ def _rescue_axes(n, radius, depth, cfg):
     tangent = np.cross(n,np.eye(3)[np.argmin(abs(n))])
     tangent /= np.linalg.norm(tangent)
     bitangent = np.cross(n,tangent)
+    expanded = isinstance(cfg, V076Config) and cfg.enable_v076_search_expansion
+    if expanded and n[2] <= -.14:
+        yield n
     for angle in (tilt,.65*tilt):
         for t in np.arange(8)*math.pi/4:
             d = n*math.cos(angle)+(math.cos(t)*tangent+math.sin(t)*bitangent)*math.sin(angle)
             if d[2]<=-.14:
                 yield d
+    if expanded:
+        for angle, offset, count in ((tilt,.5,8), (.65*tilt,.5,8), (.35*tilt,0.,12)):
+            for t in (np.arange(count)+offset)*(2*math.pi/count):
+                d = n*math.cos(angle)+(math.cos(t)*tangent+math.sin(t)*bitangent)*math.sin(angle)
+                if d[2] <= -.14:
+                    yield d
+
+
+def _fan_axes(n, cfg):
+    tangent = np.cross(n, np.eye(3)[np.argmin(abs(n))])
+    tangent /= np.linalg.norm(tangent)
+    bitangent = np.cross(n, tangent)
+    # Visit opposite quadrants early so a small exit budget covers both sides.
+    for shift in range(3):
+        for j,k in enumerate((0,6,2,8,4,10,1,7,3,9,5,11)):
+            phi = k*math.pi/6
+            side = math.cos(phi)*tangent + math.sin(phi)*bitangent
+            deg = (4.,7.,10.)[(j//2+shift)%3]
+            if deg <= cfg.visible_max_departure_deg:
+                angle = math.radians(deg)
+                yield math.cos(angle)*n + math.sin(angle)*side
 
 
 def _cap_reject_key(a, end, normal, cfg):
@@ -537,6 +608,7 @@ def _route_one_elbow(
     micro=False,
     cap_guard=None,
     exit_axes=None,
+    rescue=False,
 ):
     """Return knee, routing status and optional standoff."""
     def reject(key):
@@ -657,6 +729,7 @@ def _route_one_elbow(
     fallback = None
     best_rank = -1
     extra_checks = 0
+    expanded_pass = False
 
     def attempt(knee, low, high, status):
         nonlocal fallback, best_rank, extra_checks
@@ -682,7 +755,7 @@ def _route_one_elbow(
         coaxial = not visible or _cap_ok(entered, knee, tip_radius, penetration, n_unit, cfg)
         if detail is not None and not coaxial and not dogleg_bends:
             reject(_cap_reject_key(entered,knee,n_unit,cfg))
-        if tip_mode == "selective_dogleg" and (dot < math.cos(math.radians(10)) or
+        if tip_mode == "selective_dogleg" and (expanded_pass or dot < math.cos(math.radians(10)) or
                 (cfg.enable_tiered_clearance and (not coaxial or length > limit))):
             for b, b_tup in dogleg_bends:
                 leg = knee-b
@@ -742,7 +815,7 @@ def _route_one_elbow(
                 if conflict:
                     if detail is not None:
                         reject("support_conflict")
-                    if guard or (index.guards and index.conflicts(parts, guards_only=True)):
+                    if expanded_pass or guard or (index.guards and index.conflicts(parts, guards_only=True)):
                         continue
                     # Allow a joint only inside a proven overlap; otherwise keep
                     # a last-resort route exclusively for mandatory birth anchors.
@@ -858,6 +931,79 @@ def _route_one_elbow(
             high = low
         if fallback and best_rank > 0:
             return fallback
+
+    # Only expand after every complete path failed, including the arm and column.
+    # Keep the original exit guards for rescue/micro contacts and never shorten a
+    # normal, relay or load-bearing tip to the experimental length.
+    if (fallback is None and isinstance(cfg, V076Config) and cfg.enable_tiered_clearance
+            and essential and tip_mode == "selective_dogleg"):
+        expanded = cfg.enable_v076_search_expansion
+        short = (cfg.experimental_short_rescue_tip and rescue and not load
+                 and tip_radius <= .0800001 and 0 < penetration <= .008001)
+        expanded_pass = True
+        gap = max(cfg.tip_min_hard_clearance_mm, cfg.tip_safe_clearance_mm)
+
+        def exits_for(axes, lengths):
+            exits = []
+            for ax in axes:
+                if ax[2] > -slope:
+                    continue
+                for size in lengths:
+                    if size >= limit:
+                        continue
+                    end = entered + size*ax
+                    b = entered + (size-.08)*ax
+                    if (not _cap_ok(entered,end,tip_radius,penetration,n_unit,cfg)
+                            or (index is not None and index.conflicts([Member(entered,end,tip_radius,neck_r)]))
+                            or not _segment_clear_in_volume(entered,b,stack,steps=4,start_step=2,vol_key="solid_3d")
+                            or not cone_clear(engine,entered,end,tip_radius,neck_r,gap,(contact,n_unit))):
+                        continue
+                    exits.append((b,tuple(b)))
+                    break
+                if len(exits) == 6:
+                    break
+            return exits
+
+        def retry(knee_radii):
+            # Fixed upper bound per phase. A knee belongs to only one dot band.
+            if not dogleg_bends:
+                return None
+            for r in knee_radii:
+                for dz in dict.fromkeys(dz_opts):
+                    if (r > cfg.route_search_max_xy_mm or dz > cfg.route_search_max_dz_mm
+                            or r/dz > (2.6 if wide_search else 1.85)):
+                        continue
+                    for da in angle_offsets[:14]:
+                        angle = base_ang + da
+                        knee = contact + [r*math.cos(angle), r*math.sin(angle), -dz]
+                        result = attempt(knee, min(bands), 1.01, "elbow")
+                        if result:
+                            return result
+            return fallback
+
+        tight = (.45, .70) if expanded else ()
+        if expanded and dogleg_bends:
+            result = retry(tight)
+            if result:
+                return result
+        retry_radii = (*tight, 1., 1.7, 2.5, 3.4, 4.5, 5.8, 7.5)
+        if expanded:
+            # Some guarded rescues have many safe axes, only a few of which
+            # were tried in the first pass. Never synthesize an unguarded exit.
+            if exit_axes is None:
+                axes = _fan_axes(n_unit, cfg)
+            else:
+                tried = [np.subtract(b,entered)/math.dist(b,entered) for b,_ in dogleg_bends]
+                axes = (ax for ax in exit_axes if all(ax@u < .999999 for u in tried))
+            dogleg_bends = exits_for(axes, dict.fromkeys((cfg.tip_min_length_mm, *sizes)))
+            result = retry(retry_radii)
+            if result:
+                return result
+        if short:
+            dogleg_bends = exits_for(exit_axes if exit_axes is not None else (direction,), (.55,))
+            result = retry(retry_radii)
+            if result:
+                return result
 
     return fallback or (None, "blocked_skipped", None)
 
@@ -1107,6 +1253,14 @@ def _generate_truss_braces(specs, engine, stack, plate_z, cfg, *, owners=None, b
     ceiling = [min(top[i] - cfg.brace_breakoff_margin_mm,
                    sp.contact_xyz[2] - (sp.penetration_mm or 0) - cfg.brace_surface_margin_mm)
                for i, sp in enumerate(specs)]
+    short_braces = isinstance(cfg, V080Config) and cfg.enable_short_column_braces
+    short_caps = []
+    if short_braces:
+        for i, sp in enumerate(specs):
+            # The actual shaft spans base top to knee, not raft to contact.
+            shoulder = min(cfg.brace_breakoff_margin_mm, max(.55, .16*heights[i]))
+            skin = min(cfg.brace_surface_margin_mm, max(1.50, .38*heights[i]))
+            short_caps.append(min(top[i]-shoulder, sp.contact_xyz[2]-(sp.penetration_mm or 0)-skin))
     radius = cfg.brace_diam_mm / 2
     budget = math.ceil(cfg.brace_target_max_per_pillar * n)
     reject = Counter()
@@ -1151,6 +1305,9 @@ def _generate_truss_braces(specs, engine, stack, plate_z, cfg, *, owners=None, b
             return "degree"
         z = max(parts[i][0].b[2], parts[j][0].b[2]) + .5
         hi = min(ceiling[i], ceiling[j])
+        short = short_braces and min(heights[i], heights[j]) < cfg.short_column_height_mm
+        if short:
+            hi = min(short_caps[i], short_caps[j])
         minimum = d if rescue else d * 1.05
         if hi-z < max(1.3, minimum):
             return "height"
@@ -1189,6 +1346,22 @@ def _generate_truss_braces(specs, engine, stack, plate_z, cfg, *, owners=None, b
                 if rescue:
                     break
             z = upper
+        if short and not rods:
+            # Try shorter diagonals and the opposite slope before discarding a wall.
+            rise = max(1.3, minimum)
+            bottom = max(parts[i][0].b[2], parts[j][0].b[2]) + .5
+            for t in (0., .5, 1.):
+                lo = bottom+t*(hi-bottom-rise)
+                for u, v in ((i,j),(j,i)):
+                    rod = Member((*xy[u], lo), (*xy[v], lo+rise), radius)
+                    if (not conflict(u,v,rod) and _segment_clear_in_volume(
+                            np.asarray(rod.a), np.asarray(rod.b), stack, steps=10,
+                            start_step=0, vol_key="dilated_brace_3d") and
+                            engine.envelope_clear(np.asarray(rod.a),np.asarray(rod.b),radius+.10,radius+.10)):
+                        rods.append((u,v,rod))
+                        break
+                if rods:
+                    break
         if not rods:
             return "empty_wall"
         # Reserve one upper tie now. Fill out the Warren pattern after coverage.
@@ -1408,6 +1581,24 @@ def _rod_targets(stack, key):
     return targets
 
 
+def neighbouring_rod_sections(stack, info):
+    """Alternate +/- Z without crossing a split, merge or a gap in the stem."""
+    comps, children = stack["components"], stack["_children"]
+    low = high = (info.layer_idx, info.label_id)
+    # Dense neighbours first, then a bounded wider search for a change in slope.
+    for step in range(1, min(24, int(.60/stack["dz_mm"] + 1e-8))+1):
+        if low is not None:
+            parents = comps[low].parent_keys
+            low = parents[0] if len(parents)==1 and len(children.get(parents[0],()))==1 else None
+            if low is not None and (step <= 4 or step%3 == 0):
+                yield comps[low]
+        if high is not None:
+            kids = children.get(high, ())
+            high = kids[0] if len(kids)==1 and len(comps[kids[0]].parent_keys)==1 else None
+            if high is not None and (step <= 4 or step%3 == 0):
+                yield comps[high]
+
+
 def _rod_contacts(engine, info, index):
     center = np.array([*info.centroid_xy, info.z])
     for i in range(8):
@@ -1443,6 +1634,14 @@ def _depth(c, cfg):
 
 def effective_contact_area(c, z=None):
     """Geometric bearing area before arm compliance and load sharing."""
+    if getattr(c, "limit_weak_credit", False) and c.penetration_mm <= .012:
+        # A shallow projected disk is an upper bound, even after the contact matures.
+        upper = math.pi*(c.tip_diam/2)**2 * max(0.,c.penetration_mm)/.024
+        return min(upper, _bearing_area(c,z))
+    return _bearing_area(c,z)
+
+
+def _bearing_area(c, z):
     if hasattr(c, "early_bearing_area"):
         if c.route_status == "invalid_apex_contact":
             return 0.
@@ -1655,6 +1854,7 @@ def generate_deterministic_supports(
     tip_mode: str | None = None,
     print_layer_mm: float | None = None,
     baseline_island_audit: dict | None = None,
+    face_mask: FaceMask | None = None,
 ) -> tuple[list[NewSupportSpec], list[BraceSpec], dict[str, Any]]:
     """Generate physics-calibrated standalone supports + planar Warren truss braces + full audits."""
     t0 = time.time()
@@ -1669,11 +1869,35 @@ def generate_deterministic_supports(
     eff_print_layer = cfg.print_layer_mm if print_layer_mm is None else float(print_layer_mm)
     if not math.isfinite(eff_print_layer) or eff_print_layer <= 0:
         raise ValueError("Print layer must be positive and finite")
+    v076 = isinstance(cfg, V076Config)
+    v077 = isinstance(cfg, V077Config)
+    v078 = isinstance(cfg, V078Config)
+    v079 = isinstance(cfg, V079Config)
+    v080 = isinstance(cfg, V080Config)
+    if face_mask is not None and (not v080 or raw_triangles is None or not cfg.precise_surfaces
+                                  or not cfg.enable_surface_classification):
+        raise ValueError("face masks require v080 and the corresponding raw triangles")
+    top_cache = TopSeatCache(seat_area) if v077 and cfg.enable_top_seat_cache else None
+    corridor_checks = {}
+    corridor_budget = (
+        corridor_search.CorridorBudget(
+            model_path_budget=cfg.corridor_model_path_budget,
+            model_seat_budget=cfg.corridor_model_seat_budget,
+            island_path_budget=cfg.corridor_max_path_checks,
+            island_seat_budget=cfg.corridor_max_seat_checks,
+        )
+        if v078 else None
+    )
+    corridor_map = None
+    expand_search = v076 and cfg.enable_v076_search_expansion
+    ordinary_bridges = (v076 and not cfg.epic and cfg.enable_v076_non_epic_explicit_bridge
+                        and cfg.enable_tiered_clearance)
     v075 = isinstance(cfg, V075Config)
     v074 = isinstance(cfg,V074Config)
     epic74 = v074 and cfg.epic
     local_coverage = v074 and cfg.local_coverage
     certified = {}
+    bridge_proofs = {}
     engine = TriangleSoupEngine(triangles, grid_res=64)
     if v074:
         engine.block_visibility = True
@@ -1693,17 +1917,24 @@ def generate_deterministic_supports(
     # Stage 1a: Bulk layer-by-layer connected-component stack (0.06/0.08 mm for minis; adaptive on >36 mm)
     max_span = float((engine.bbox_max - engine.bbox_min).max())
     eff_dz = max(cfg.slice_dz_mm, max_span / 450.0)
-    if epic74 and cfg.on_plate and max_span <= 600*eff_print_layer:
+    if epic74 and (cfg.on_plate or v080) and max_span <= 600*eff_print_layer:
         # Preserve physical exposure phase at miniature scale. A 0.001 mm
         # drift in bulk pitch can shift a late hand by a full build plane.
         eff_dz = eff_print_layer
     eff_px = max(cfg.slice_pixel_mm, max_span / 450.0)
-    stack = engine.analyze_layer_stack(dz_mm=eff_dz, pixel_mm=eff_px)
+    # Lift need not be an integral number of layers. The merge proof and
+    # the stack must see the same exposure, including on a floating model.
+    phase = {}
+    if v080 and epic74 and bed and not cfg.on_plate and eff_dz == eff_print_layer:
+        phase["first_z"] = print_plane(engine.z_min, bed.bed_z, eff_print_layer)
+    stack = engine.analyze_layer_stack(dz_mm=eff_dz, pixel_mm=eff_px, **phase)
     roots = bed.direct_roots(engine, stack, eff_print_layer) if cfg.on_plate else {}
 
     # Stage 1b: Exact continuous-geometry Morse mesh local-minima verified at ``eff_print_layer`` (0.03 mm)!
     classification = (dict(precise=True, protected_regions=cfg.protected_regions)
                       if cfg.precise_surfaces else {})
+    if face_mask is not None:
+        classification["face_mask"] = face_mask
     surfaces = classify_surfaces(triangles,raw_triangles,engine=engine,stack=stack,
                                  adjacency=cfg.adaptive, **classification) if cfg.enable_surface_classification else None
 
@@ -1730,14 +1961,26 @@ def generate_deterministic_supports(
                 label = contact_visibility(engine, pt, n)
                 if label == "PROTECTED":
                     reason = "OCCLUDED"
+        if face_mask is not None and not reason:
+            if surfaces.labels[face] == "PROTECTED":
+                reason = str(surfaces.protection_reason[face]) or "UNCERTAIN"
+            elif surfaces.user_protected[face]:
+                label = "VISIBLE"
+            elif surfaces.user_sacrificial[face]:
+                # Native labels and visibility vetoes remain intact in SurfaceMap.
+                label = "HIDDEN"
         if reason:
             label = "PROTECTED"
         # An exceptional point on a mixed triangle cannot inherit a large inset.
         inset = surfaces.inset(face,pt) if label == surfaces.labels[face] else 0.
+        if face_mask is not None and not reason and surfaces.user_sacrificial[face]:
+            inset = surfaces.sacrificial_inset(face, pt)
         verified_contacts[key] = label, inset, reason
         return verified_contacts[key]
 
     def surface_at(pt,n):
+        if face_mask is not None:
+            return verify_contact(pt, n)[:2]
         if protected(pt):
             return "PROTECTED", 0.
         if surfaces is None:
@@ -1763,6 +2006,47 @@ def generate_deterministic_supports(
         hit = engine.ray_hit_face(pt+n*.015,-n,t_min=.0001,max_dist=.04)
         return hit[1] if hit and abs(hit[0]-.015) <= .006 else None
 
+    def resolve_policy(pt, normal, role):
+        face = face_at(pt, normal)
+        _, _, reason = verify_contact(pt, normal)
+        thickness = (engine.effective_thickness(pt, normal)
+                     if face is not None and face_mask is not None and surfaces.user_sacrificial[face]
+                     else None)
+        return contact_policy(face, pt, role, surfaces, cfg, reason=reason,
+                              nz=normal[2], thickness=thickness)
+
+    def allowed_contact(pt, normal, role, diameter, depth, cone=None, *, opposite=False):
+        if face_mask is None:
+            return True
+        policy = resolve_policy(pt, normal, role)
+        if not policy.allows(diameter, depth):
+            return False
+        if cone is None:
+            return True
+        a, end, r, neck = cone
+        cap = max_cap_penetration_mm(r, depth, np.subtract(end, a), normal)
+        if cap > policy.cap+1e-7:
+            return False
+        # Check the actual clipped footprint, including disconnected neighbouring skins.
+        if diameter > .1800001 or depth > .0120001 or cap > .0200001:
+            mesh = np.frombuffer(build_frustum_triangles(a, end, r, neck), "<f4").reshape(-1,3,3)
+            polys, _, _ = frustum_intersections(engine, mesh.astype(float))
+            for f, poly in polys.items():
+                if opposite and ((poly-(np.add(a,end)/2))@np.subtract(end,a)).max() >= 0:
+                    continue
+                if surfaces.user_protected[f] or surfaces.labels[f] == "PROTECTED":
+                    return False
+                if policy.kind == "sacrificial" and not surfaces.user_sacrificial[f]:
+                    return False
+        return True
+
+    def allowed_spec(pin, pt, n, sp):
+        if face_mask is None:
+            return True
+        path = SupportPath.resolve(sp)
+        return allowed_contact(pt, n, pin.role, sp.tip_radius*2, sp.penetration_mm,
+                               (sp.contact_xyz, path.tip_end, sp.tip_radius, path.neck))
+
     def nearby_birth(c):
         """Sample real facets, including the low edge of elongated triangles."""
         origin = np.asarray(c.birth_origin)
@@ -1780,7 +2064,7 @@ def generate_deterministic_supports(
                 if (abs(seed-origin) <= delta).all() and _birth_match(
                         stack,c.comp_key,origin,seed,eff_print_layer):
                     yield seed, engine.tri_normals[hit[1]]
-            if epic74:
+            if epic74 or expand_search:
                 # Unlike facet centroids, projected subpixels also sample
                 # the first sliver of a long triangle at the birth plane.
                 label = stack["layer_labels"][c.comp_key[0]]
@@ -1811,12 +2095,14 @@ def generate_deterministic_supports(
 
     def epic_size(c, pt, normal):
         t = engine.effective_thickness(pt,normal)
-        limit = bridges.epic_diameter(replace(c,normal=normal,eff_thick=t))
+        limit = bridges.epic_diameter(replace(c,normal=normal,eff_thick=t), reliable=v080)
         if limit > .16 and engine.thin_edge_class(pt,normal) != "relief":
             return .16
         return limit
 
     def grade(c):
+        if v080:
+            c.limit_weak_credit = True
         if cfg.precise_surfaces and (c.role in ("island","birth_ring","hidden_anchor") or c.load_critical):
             c.surface,c.inset,c.protection_reason = verify_contact(c.point,c.normal)
             if (c.role == "island" and c.comp_key is not None and
@@ -1845,6 +2131,8 @@ def generate_deterministic_supports(
                 c.wrist = c.terminal_birth
             elif not cfg.adaptive:
                 c.wrist = c.critical and any(math.dist(c.point, p) <= .08 for p in cfg.wrist_births)
+        if v080 and c.role == "island":
+            c.primary_birth = bool(not cfg.on_plate and c.layer_idx == 0 and c.comp_key is not None)
         c.tip_diam,c.pillar_diam = _grade_support(c,cfg,engine.z_min)
         if c.surface in ("SOLE","MATING") and not c.rod:
             heavy = c.role == "island" and c.inset >= .3
@@ -1952,9 +2240,21 @@ def generate_deterministic_supports(
         fine_added += 1
 
     filtered = {"raster": 0, "mesh_minima": 0}
+    vanishing_children = None
+    if v079 and cfg.epic_sparse and cfg.enable_v079_epic_vanishing_speck_filter:
+        filtered["vanishing_speck"] = 0
+        vanishing_children = {}
+        for ck_i, cinfo in stack["components"].items():
+            for pk_i in cinfo.parent_keys:
+                vanishing_children.setdefault(pk_i, []).append(ck_i)
     retained = []
     for isl in islands:
-        if isl.area_mm2 < 0.06 and engine.is_texture_bump(isl.point, eff_print_layer):
+        if (vanishing_children is not None and isl.source == "raster"
+                and isl.area_mm2 <= 0.0032 + 1e-9 and isl.comp_key is not None
+                and not vanishing_children.get(isl.comp_key)):
+            # 1-layer-only (<=2 pixel at 0.04 mm) vanishing raster dust with zero upward continuation.
+            filtered["vanishing_speck"] += 1
+        elif isl.area_mm2 < 0.06 and engine.is_texture_bump(isl.point, eff_print_layer):
             filtered[isl.source] += 1
         else:
             retained.append(isl)
@@ -2089,6 +2389,13 @@ def generate_deterministic_supports(
     index = SupportIndex()
     arm_rejects = Counter()
 
+    def root_gap(pt, diameter, other):
+        gap = _root_gap(pt, diameter, other)
+        if v076 and other.bridge:
+            foot = np.asarray(other.bridge.p2) + np.asarray(other.bridge_normal)*other.penetration_mm
+            gap = min(gap, math.dist(pt,foot)-diameter/2-(other.bridge.radius2 or other.bridge.radius))
+        return gap
+
     def root_clear(c, pt, diameter, *, omit=None, bridge_top=False):
         for other in routed_selected:
             if other is c or other is omit:
@@ -2109,11 +2416,11 @@ def generate_deterministic_supports(
                 gap_limit = (cfg.epic_foot_clearance_mm
                              if epic74 and c.role == "island" and (bridge_top or other.bridge is not None)
                              else cfg.visible_min_root_clearance_mm)
-                if _root_gap(pt, diameter, other) < gap_limit:
+                if root_gap(pt, diameter, other) < gap_limit:
                     return False
         return True
 
-    rigid_bed = bridges.bed_trunk(stack, roots) if epic74 else {}
+    rigid_bed = bridges.bed_trunk(stack, roots) if epic74 or v076 else {}
     bridge_stats = Counter()
     detailed_rejects = Counter()
     inboard_checks = {}
@@ -2164,7 +2471,7 @@ def generate_deterministic_supports(
                                  standoff_radius=upper if bend is not None else None)
                 proof = safe_apex_cap(site,actual,stats)
                 if (not proof or index.conflicts(members(actual))
-                        or not _checked_path(engine,actual,axis,local,True)):
+                        or not allowed_spec(c,p,c.normal,actual) or not _checked_path(engine,actual,axis,local,True)):
                     continue
                 seed = replace(c,point=c.point.copy(),normal=c.normal.copy())
                 c.apex, c.locked, c.micro = proof, True, False
@@ -2232,7 +2539,7 @@ def generate_deterministic_supports(
             actual = replace(sp, knee_xyz=knee, standoff_xyz=bend,
                              standoff_radius=sp.tip_upper_radius if bend is not None else None)
             evidence = patch.prove(pt,n,face,proof.migration_mm,actual,on_birth_branch(c,pt))
-            if evidence is None or not _checked_path(engine,actual,n,local,True):
+            if evidence is None or not allowed_spec(c,pt,n,actual) or not _checked_path(engine,actual,n,local,True):
                 continue
             c.footprint = evidence
             c.locked = True
@@ -2251,18 +2558,50 @@ def generate_deterministic_supports(
             max_sub1_length_mm=min(local.tip_max_length_mm,2.2),penetration_mm=depth,
             base_top_radius=c.pillar_diam/2,base_bot_radius=cfg.base_bot_radius_mm,base_z=plate_z)
 
-    def prove_pin(c,pt,n,sp,strong=False,measured=None):
+    def seat_rejects(c, location):
+        if v076 and c.island_id is not None:
+            record = island_trials.setdefault(c.island_id, {})
+            return record.setdefault("seat_rejects", {}).setdefault(location, {})
+        return None
+
+    def prove_top(c, pt, n, face, cone, **options):
+        args = engine, surfaces, bed, eff_print_layer, cfg, pt, n, face, cone
+        options.update(birth_z=c.birth_z if c.role == "island" else None, verify_contact=verify_contact)
+        if top_cache is not None:
+            return top_cache.measure(c.comp_key, *args, **options)
+        return seat_area(*args, **options)
+
+    def credit_pin(pin, area, measured):
+        if "adjacent_layer_area" in measured:
+            pin.adjacent_layer_area = measured["adjacent_layer_area"]
+        bevel = measured.get("positive_bevel")
+        if bevel:
+            pin.positive_bevel = bevel
+        relay.set_areas(pin, area, area if bevel else measured["projected"], eff_print_layer)
+
+    def prove_pin(c,pt,n,sp,strong=False,measured=None,check_cap=True):
+        if not allowed_spec(c, pt, n, sp):
+            return 0.
         if c.role == "island" and not _birth_match(stack,c.comp_key,np.asarray(c.birth_origin),pt,eff_print_layer):
             return 0.
         path = SupportPath.resolve(sp)
-        return seat_area(engine,surfaces,bed,eff_print_layer,cfg,pt,n,face_at(pt,n),
+        return prove_top(c,pt,n,face_at(pt,n),
                          (sp.contact_xyz,path.tip_end,sp.tip_radius,path.neck),
-                         birth_z=c.birth_z if c.role=="island" else None,spec=sp,strong=strong,measured=measured,
+                         spec=sp,strong=strong,measured=measured,
                          relay_anchor=v075 and getattr(c,"relay_anchor",False),
-                         verify_contact=verify_contact)
+                         rejects=seat_rejects(c, "pin"), check_cap=check_cap)
 
-    def explicit_routes(c, origins, ceiling):
-        if not origins or not c.comp_key:
+    def host_approved(key, bridge, areas, margins):
+        cap, moment = margins.get(key, (0., 0.))
+        span = sum(math.dist(p.p1, p.p2) for p in bridge.pieces)
+        demand = _required_capacity(stack["components"][key].area_mm2, cfg)
+        return bridges.host_supports(span, areas, cap, moment, cfg.capacity_target,
+                                     rigid_bed.get(key, 0.), demand)
+
+    pending_hosts = {}
+
+    def explicit_routes(c, origins, ceiling, *, preplanned=(), retry=False, max_birth_dz=None):
+        if not (origins or preplanned) or not c.comp_key:
             return
         verified = plate_chain()
         active_keys = {}
@@ -2270,53 +2609,76 @@ def generate_deterministic_supports(
             if pin.spec or pin.bridge_verified or pin.plate_area:
                 active_keys.setdefault(pin.comp_key,[]).append(pin)
         host_capacity = {}
-        proposals = []
+        accepted_top = {}
+        proposals = list(preplanned)
+        dz_cap = eff_print_layer if max_birth_dz is None else max_birth_dz
         for pt,n in origins:
-            if c.role=="island" and not _birth_match(stack,c.comp_key,np.asarray(c.birth_origin),pt,eff_print_layer):
+            if c.role=="island" and not _birth_match(stack,c.comp_key,np.asarray(c.birth_origin),pt,dz_cap):
                 continue
-            diam = min(ceiling,epic_size(c,pt,n))
+            diam = min(ceiling,c.tip_diam,.18) if ordinary_bridges else min(ceiling,epic_size(c,pt,n))
             essential = c.role=="island" or (v075 and getattr(c,"relay_anchor",False))
             for plan in bridges.plan_bridges(engine,pt,n,diam,cfg,eff_print_layer,bridge_stats,essential=essential):
                 proposals.append((plan,pt,n))
 
+        def defer_host(row):
+            if v076 and not retry and c.role == "island":
+                pending = pending_hosts.setdefault(c.island_id, [])
+                if len(pending) < 24:
+                    pending.append(row)
+
         def accept(row):
             plan,pt,n = row
+            if preplanned and not _birth_match(stack,c.comp_key,np.asarray(c.birth_origin),pt,eff_print_layer):
+                return False
             b,nb = plan.bridge,np.asarray(plan.host_normal)
+            if v076 and not epic74 and max(b.radius,b.radius2)*2 > min(.18,cfg.visible_max_tip_diam)+1e-9:
+                bridge_stats["diameter"] += 1
+                return False
             foot = np.asarray(b.p2)+plan.depth*nb
             proposed = replace(c,point=pt,normal=n,bridge=b,bridge_normal=plan.host_normal,
                                penetration_mm=plan.depth,tip_diam=b.radius*2)
             key = bridge_host_key(proposed)
             if key not in verified:
+                if key is not None:
+                    defer_host(row)
                 bridge_stats["unverified_host"] += 1
                 return False
             if (protected(b.p2) or verify_contact(pt,n)[2] or verify_contact(foot,nb)[2]
                     or surface_at(foot,nb)[0]=="PROTECTED"
                     or not root_clear(c,pt,proposed.tip_diam,bridge_top=True)
-                    or any(min(_root_gap(q,2*b.radius2,x) for q in (b.p2,foot)) <
-                           cfg.epic_foot_clearance_mm for x in routed_selected)
+                    or (not v076 and any(min(_root_gap(q,2*b.radius2,x) for q in (b.p2,foot)) <
+                           cfg.epic_foot_clearance_mm for x in routed_selected))
                     or any(not bridges.root_pair_clear(proposed,x,cfg) for x in routed_selected)
                     or index.conflicts(_bridge_members(b))):
                 bridge_stats["protected_or_conflict"] += 1
                 return False
-            if not bridges.clear_bridge(engine,b,(n,nb),plan.depth,
-                    cfg.epic_bridge_gap_mm,cfg.epic_bridge_gap_mm):
+            if not bridges.check_clearance(engine,b,(n,nb),plan.depth,cfg):
                 bridge_stats["clearance"] += 1
                 return False
             if not bridges.layer_chain(b,bed.bed_z,eff_print_layer):
                 bridge_stats["layer_chain"] += 1
                 return False
             areas = []
+            top = {} if v077 else None
             for cone,q,nn in zip(bridges.end_views(b),(pt,foot),(n,nb)):
                 a,end,r,_ = cone
                 face = face_at(q,nn)
+                if not allowed_contact(q, nn, "bridge", 2*r, plan.depth, cone, opposite=len(b.pieces)==1):
+                    bridge_stats["face_policy"] += 1
+                    return False
                 if (engine.micro_thickness(q,nn) is not None and
                         not engine.safe_micro_cap(q,nn,r,plan.depth,end-a,face,surfaces,
-                                                  max_departure_deg=cfg.epic_micro_departure_deg)):
+                                                  max_departure_deg=(cfg.visible_max_departure_deg if not epic74
+                                                                     else cfg.epic_micro_departure_deg))):
                     bridge_stats["backface"] += 1
                     return False
-                area = seat_area(engine,surfaces,bed,eff_print_layer,cfg,q,nn,face,cone,
-                                 birth_z=c.birth_z if q is pt and c.role=="island" else None,
-                                 opposite=len(b.pieces)==1,strong=r>=.12,verify_contact=verify_contact)
+                if q is pt:
+                    area = prove_top(c,q,nn,face,cone,opposite=len(b.pieces)==1,strong=r>=.12,
+                                     bridge_top=True,measured=top,rejects=seat_rejects(c,"top_seat"))
+                else:
+                    area = seat_area(engine,surfaces,bed,eff_print_layer,cfg,q,nn,face,cone,
+                                     opposite=len(b.pieces)==1,strong=r>=.12,verify_contact=verify_contact,
+                                     rejects=seat_rejects(c,"foot_seat"))
                 if not area:
                     bridge_stats["top_seat" if q is pt else "foot_seat"] += 1
                     return False
@@ -2325,20 +2687,48 @@ def generate_deterministic_supports(
                 for k,info,active,shares in _load_layers(stack["components"],active_keys,cfg):
                     if k in verified:
                         host_capacity[k] = _load_margins(info,list(active.values()),cfg,shares)[:2]
-            cap,moment = host_capacity.get(key,(0.,0.))
-            span = sum(math.dist(p.p1,p.p2) for p in b.pieces)
-            if not bridges.host_supports(span,areas,cap,moment,cfg.capacity_target,
-                    rigid_bed.get(key,0.),_required_capacity(stack["components"][key].area_mm2,cfg)):
+            if not host_approved(key,b,areas,host_capacity):
+                defer_host(row)
                 bridge_stats["host_load"] += 1
                 return False
             certified[id(c)] = (b,min(areas))
+            if v076:
+                bridge_proofs[id(c)] = key, tuple(areas)
+            if top:
+                accepted_top.update(top)
             return True
 
         chosen = bridges.first_accepted(sorted(proposals,key=lambda row:row[0].score),accept)
         if chosen:
             plan,pt,n = chosen
-            yield pt,n,plan.bridge,replace(c,bridge_normal=plan.host_normal,
-                    penetration_mm=plan.depth,tip_diam=plan.bridge.radius*2)
+            proposal = replace(c,bridge_normal=plan.host_normal,
+                               penetration_mm=plan.depth,tip_diam=plan.bridge.radius*2)
+            if "positive_bevel" in accepted_top:
+                proposal.positive_bevel = accepted_top["positive_bevel"]
+            yield pt,n,plan.bridge,proposal
+
+    def commit_bridge(c, pt, normal, bridge, proposal, proven):
+        if cfg.enable_tiered_clearance:
+            c.bridge_normal = proposal.bridge_normal
+            c.point, c.normal = pt, normal
+            c.penetration_mm, c.tip_diam = proposal.penetration_mm, proposal.tip_diam
+        c.bridge = bridge
+        if proven:
+            c.bearing_area = certified[id(c)][1]
+            if hasattr(proposal, "positive_bevel"):
+                c.positive_bevel = proposal.positive_bevel
+            c.bridge_verified = True
+            c.locked = True
+        selected_pts.append(c.point)
+        mini_bridges.append(bridge)
+        index.put(-len(mini_bridges), _bridge_members(bridge))
+        route_counts["mini_bridge"] += 1
+        role_counts[c.role] = role_counts.get(c.role,0)+1
+        c.route_status = "mini_bridge"
+        routed_selected.append(c)
+        if c.island_id is not None:
+            island_anchor_mode[c.island_id] = "mini_bridge"
+        return True
 
     island_trials = {}
     def route(c):
@@ -2351,14 +2741,45 @@ def generate_deterministic_supports(
         record["route"] = c.route_status
         return ok
 
+    def needs_proof(c):
+        return v080 and (c.sacrificial or
+                         (cfg.enable_birth_seat_proof and c.role in ("island", "birth_ring")
+                          and (c.primary_birth or c.critical_birth or c.critical)))
+
     def route_impl(c):
+        if face_mask is not None:
+            policy = resolve_policy(c.point, c.normal, c.role)
+            c.user_protected = policy.kind == "protected"
+            if policy.kind == "blocked":
+                c.surface = "PROTECTED"
+            elif policy.kind in ("protected", "rim"):
+                if c.role in ("hidden_anchor", "sole") or c.load_critical:
+                    return False
+                c.tip_diam = min(c.tip_diam, policy.diameter)
+                c.penetration_mm = min(c.penetration_mm, policy.depth)
+            elif (policy.kind == "sacrificial" and not c.rod and not c.load_critical
+                  and c.role in ("island", "birth_ring", "hidden_anchor", "stability")):
+                original = replace(c)
+                c.sacrificial = True
+                c.tip_diam, c.penetration_mm = policy.diameter, policy.depth
+                c.pillar_diam = max(c.pillar_diam, cfg.heavy_pillar_diam)
+                if route_once(c):
+                    return True
+                vars(c).update(vars(original))
+                if c.role == "hidden_anchor":
+                    return False
+                c.tip_diam, c.penetration_mm = min(.18, c.tip_diam), min(.016, c.penetration_mm)
         if not epic74 or c.surface == "PROTECTED":
             return route_once(c)
         # Grade again after optional/load policies and try the smaller,
         # independently validated fallbacks if no large disk can be seated.
         diameter = epic_size(c,c.point,c.normal)
+        if face_mask is not None:
+            diameter = min(diameter, policy.diameter)
         if c.role == "thin_edge":
             diameter = min(diameter,.16)
+        elif v080 and not (c.primary_birth or c.critical or c.load_critical or c.role=="hidden_anchor"):
+            diameter = min(diameter,.22)
         c.tip_diam = diameter
         c.penetration_mm = min(.016,_depth(c,cfg))
         if diameter >= .24:
@@ -2368,6 +2789,8 @@ def generate_deterministic_supports(
             c.penetration_mm = min(.026,max(.008,reach+.003))
             if cfg.visible_depth_override is not None:
                 c.penetration_mm = min(c.penetration_mm,cfg.visible_depth_override)
+        if face_mask is not None:
+            c.penetration_mm = min(c.penetration_mm, policy.depth)
         if route_once(c,bridge_ceiling=diameter if diameter<=.16 else None):
             return True
         if diameter > .24 and c.role != "thin_edge" and c.surface != "PROTECTED":
@@ -2421,6 +2844,10 @@ def generate_deterministic_supports(
         weak_seats = []
         if epic74:
             local_cfg = replace(local_cfg, visible_max_cap_depth_mm=cfg.visible_max_cap_depth_mm)
+        if c.sacrificial:
+            local_cfg = replace(local_cfg, visible_max_cap_depth_mm=c.penetration_mm+.008)
+        elif c.user_protected:
+            local_cfg = replace(local_cfg, visible_max_cap_depth_mm=.020)
         bridge_origins = []
         low_z = cfg.on_plate and c.point[2] < bed.knee_min_z
         micro_site = False
@@ -2443,12 +2870,12 @@ def generate_deterministic_supports(
             return label == c.surface or (cfg.enable_tiered_clearance and c.surface == "VISIBLE"
                                           and label in ("SOLE", "MATING", "HIDDEN"))
 
-        def trial(pt, normal, *, rescue=False):
+        def trial(pt, normal, *, rescue=False, guided=False):
             if micro_site and not same_skin(pt,normal):
                 rejects["birth_mismatch"] = rejects.get("birth_mismatch", 0) + 1
                 return None, "blocked_skipped", None
             if not root_clear(c, pt, c.tip_diam):
-                if (epic74 and is_isl and not rescue and len(bridge_origins)<6
+                if (epic74 and is_isl and not guided and not rescue and len(bridge_origins)<6
                         and root_clear(c,pt,.15,bridge_top=True)
                         and not any(math.dist(pt,q)<.012 and normal@m>.97 for q,m in bridge_origins)):
                     bridge_origins.append((pt,normal))
@@ -2458,7 +2885,7 @@ def generate_deterministic_supports(
                 if not heavy_site(replace(c, normal=normal, inset=surface_at(pt, normal)[1],
                                            eff_thick=engine.effective_thickness(pt, normal))):
                     return None, "blocked_skipped", None
-            if ((is_isl or (epic74 and c.role in ("overhang","stability")))
+            if (not guided and (is_isl or (epic74 and c.role in ("overhang","stability")))
                     and (not c.micro or epic74 or (v074 and is_isl)) and cfg.enable_tiered_clearance
                     and len(bridge_origins)<(6 if is_isl else 1)):
                 if not any(math.dist(pt,q)<(.015 if epic74 else .08) and
@@ -2466,9 +2893,27 @@ def generate_deterministic_supports(
                     bridge_origins.append((pt, normal))
             if low_z:
                 return None, "blocked_skipped", None
-            if epic74 and c.tip_diam > epic_size(c,pt,normal):
+            if epic74 and not c.sacrificial and c.tip_diam > epic_size(c,pt,normal):
                 return None, "blocked_skipped", None
-            for depth in ((min(c.penetration_mm,.008),) if rescue else _retry_depths(c, cfg)):
+            # A new site on the same shell can have a much thinner opposing skin.
+            guard_micro = micro_site or (guided and not rescue and engine.micro_thickness(pt, normal) is not None)
+            required = needs_proof(c)
+            depths = (min(c.penetration_mm,.008),) if rescue else _retry_depths(c, cfg)
+            if required and not rescue and not c.micro:
+                if c.sacrificial:
+                    depths = (c.penetration_mm,)
+                else:
+                    top = .026 if cfg.visible_depth_override is None else cfg.visible_depth_override
+                    if c.user_protected:
+                        top = min(top, .012)
+                    depths = tuple(d for d in cfg.birth_depths_mm if d <= top) or (top,)
+                    guard_micro |= engine.micro_thickness(pt, normal) is not None
+            for depth in depths:
+                if not allowed_contact(pt, normal, c.role, c.tip_diam, depth):
+                    continue
+                if required and is_isl and not _birth_match(
+                        stack,c.comp_key,np.asarray(c.birth_origin),pt,eff_print_layer):
+                    continue
                 guard = None
                 exits = None
                 if rescue:
@@ -2497,8 +2942,9 @@ def generate_deterministic_supports(
                     def guard(path):
                         return safe_exit(np.subtract(path.tip_end, entered))
                 elif anchor and c.tip_diam <= .16:
-                    exits = [normal, *_rescue_axes(normal,tip_r,depth,local_cfg)]
-                elif micro_site:
+                    axes = _rescue_axes(normal,tip_r,depth,local_cfg)
+                    exits = [normal, *(d for d in axes if not expand_search or d is not normal)]
+                elif guard_micro:
                     face = face_at(pt,normal)
                     if c.micro and tip_mode == "selective_dogleg":
                         exits = list(engine.micro_axes(pt,normal,tip_r,depth,face,surfaces))
@@ -2520,13 +2966,29 @@ def generate_deterministic_supports(
                     wide_search=anchor or wide_relay or is_isl or c.role in ("birth_ring", "blade_birth"), tip_mode=tip_mode,
                     index=index, guard=c.role == "blade_birth", preserve_ring=c.role == "birth_ring",
                     essential=wide_relay or anchor or is_isl or c.role == "birth_ring",
-                    penetration=depth, rejects=rejects, cfg=local_cfg, visible=epic74 or c.micro or c.surface == "VISIBLE",
-                    load=load, **(dict(micro=c.micro, cap_guard=guard, exit_axes=exits)
-                                  if micro_site or rescue or exits is not None else {}))
+                    penetration=depth, rejects=rejects, cfg=local_cfg, visible=required or epic74 or c.micro or c.surface == "VISIBLE",
+                    load=load, rescue=rescue, **(dict(micro=c.micro, cap_guard=guard, exit_axes=exits)
+                                  if guard_micro or rescue or exits is not None else {}))
                 for key in ("reject_arm_angle", "reject_arm_xy"):
                     arm_rejects[key] += rejects.pop(key, 0)
                 if result[0] is not None:
-                    if v075 and is_isl and (rescue or (c.micro and depth <= .010)):
+                    if required or face_mask is not None:
+                        sp = pin_spec(c,pt,normal,result[0],result[2],depth,local_cfg)
+                        if not allowed_spec(c, pt, normal, sp):
+                            continue
+                    if required:
+                        measured = {}
+                        strong = c.sacrificial or (epic74 and c.tip_diam >= .24)
+                        early = prove_pin(c,pt,normal,sp,strong=strong,measured=measured,
+                                          check_cap=not c.sacrificial)
+                        if not early or not _checked_path(engine,sp,normal,local_cfg,True):
+                            rejects["early_seat"] = rejects.get("early_seat", 0)+1
+                            continue
+                        credit_pin(c,early,measured)
+                        certified[id(c)] = sp, early
+                        c.penetration_mm = depth
+                        return result
+                    if v075 and is_isl and (guided or rescue or (c.micro and depth <= .010)):
                         sp = pin_spec(c,pt,normal,result[0],result[2],depth,local_cfg)
                         measured = {}
                         early = prove_pin(c,pt,normal,sp,measured=measured)
@@ -2540,7 +3002,9 @@ def generate_deterministic_supports(
                                     and not verify_contact(pt,normal)[2] and guard(SupportPath.resolve(sp))):
                                 weak_seats.append((measured,sp,pt,normal,result))
                             continue
-                        relay.set_areas(c,early,measured["projected"],eff_print_layer)
+                        credit_pin(c,early,measured)
+                        if guided or "positive_bevel" in measured:
+                            certified[id(c)] = sp, early
                     if epic74 and (anchor or c.tip_diam >= .24):
                         knee,_,bend = result
                         sp = pin_spec(c,pt,normal,knee,bend,depth,local_cfg)
@@ -2559,9 +3023,45 @@ def generate_deterministic_supports(
 
         knee, r_status, bend = trial(c.point, c.normal)
 
+        if c.sacrificial and knee is None:
+            return False
+
         # Tier 2 escalation for trapped islands: try nudged contact points slightly around the island bottom!
         used_pt = c.point
         used_nrm = c.normal
+        guided_origins = None
+
+        def get_guided_origins():
+            nonlocal guided_origins
+            if guided_origins is not None:
+                return guided_origins
+            guided_origins = []
+            if (is_isl and v077 and cfg.enable_birth_plane_guided_search
+                    and c.comp_key is not None and (not epic74 or bridge_ceiling is not None)):
+                def eligible(pt, n):
+                    return (_birth_match(stack, c.comp_key, np.asarray(c.birth_origin), pt, eff_print_layer)
+                            and compatible_surface(pt, n) and root_clear(c, pt, min(.14, c.tip_diam)))
+
+                depth = min(c.penetration_mm, cfg.visible_edge_depth) if ordinary_bridges else c.penetration_mm
+                guided_origins = guided_birth_sites(engine, surfaces, stack, bed, c, eff_print_layer,
+                                                    face_at, eligible, depth)
+                island_trials.setdefault(c.island_id, {})["guided_origin_count"] = len(guided_origins)
+            return guided_origins
+
+        def retry_origins(fallback):
+            for pt, n in fallback:
+                yield pt, n, False
+            for pt, n in get_guided_origins():
+                yield pt, n, True
+
+        if knee is None and needs_proof(c) and is_isl and not low_z:
+            for pt, normal in sorted(nearby_birth(c), key=lambda pair: pair[1][2]):
+                if not (compatible_surface(pt,normal) and on_birth_branch(c,pt)):
+                    continue
+                knee,r_status,bend = trial(pt,normal)
+                if knee is not None:
+                    used_pt, used_nrm = pt, normal
+                    break
         lowest_local = None
         if knee is None and v074 and is_isl:
             # Raster birth centroids can sit 0.005-0.015 mm above the true lowest mesh vertex,
@@ -2707,6 +3207,15 @@ def generate_deterministic_supports(
                 sites = [site] if site else []
                 apex_attempts[c.island_id] = Counter() if site else Counter(no_valid_apex=1)
 
+        if (knee is None and is_isl and v077 and cfg.enable_birth_plane_guided_search
+                and not low_z and c.tip_diam <= .18 and c.comp_key is not None
+                and (not epic74 or bridge_ceiling is not None)):
+            for pt, n in get_guided_origins():
+                knee, r_status, bend = trial(pt, n, guided=True)
+                if knee is not None:
+                    used_pt, used_nrm = pt, n
+                    break
+
         if knee is None and not low_z and (micro_site or site is not None
                 or (cfg.enable_apex_seated_contact and patch is not None)):
             # Enumerate diameter before depth. Keep the original pillar, taper
@@ -2737,8 +3246,8 @@ def generate_deterministic_supports(
                     if cfg.visible_depth_override is not None and depth > cfg.visible_depth_override:
                         continue
                     c.penetration_mm = depth
-                    for pt,n in places:
-                        knee,r_status,bend = trial(pt,n)
+                    for pt,n,guided in retry_origins(places):
+                        knee,r_status,bend = trial(pt,n,guided=guided)
                         if knee is not None:
                             c.locked, c.rescue_depth_limit = True, depth
                             used_pt,used_nrm = pt,n
@@ -2768,11 +3277,19 @@ def generate_deterministic_supports(
                 if root_clear(c, v_nudged, min(.15, c.tip_diam), bridge_top=epic74):
                     bridge_origins.insert(0, (v_nudged, n_best))
             rescue_origins.extend(bridge_origins[:4])
+            if expand_search and c.comp_key is not None:
+                for pt, nn in nearby_birth(c):
+                    if (same_skin(pt, nn) and compatible_surface(pt, nn)
+                            and root_clear(c, pt, min(.16, c.tip_diam))
+                            and not any(math.dist(pt, q)<.03 for q,_ in rescue_origins)):
+                        rescue_origins.append((pt, nn))
+                        if len(rescue_origins) >= 6:
+                            break
             if not rescue_origins and root_clear(c, c.point, min(.16, c.tip_diam)):
                 rescue_origins = [(c.point, c.normal)]
             saved = c.tip_diam, c.penetration_mm, local_cfg
             local_cfg = replace(local_cfg, visible_max_departure_deg=min(20., cfg.rescue_departure_deg))
-            sizes = relay.rescue_sizes(saved[0], epic74) if v075 else (
+            sizes = relay.rescue_sizes(saved[0], epic74, reliable=v080) if v075 else (
                 (.15, .16) if epic74 else (.16, .14))
             for diam in sizes:
                 c.tip_diam = diam if v075 else (min(diam, c.tip_diam) if diam >= .16 else diam)
@@ -2781,10 +3298,10 @@ def generate_deterministic_supports(
                     if cfg.visible_depth_override is not None and dep > cfg.visible_depth_override:
                         continue
                     c.penetration_mm = min(dep, saved[1]) if dep > .006 else dep
-                    for pt, nn in rescue_origins:
+                    for pt, nn, guided in retry_origins(rescue_origins):
                         if not _birth_match(stack, c.comp_key, np.asarray(c.birth_origin), pt, eff_print_layer):
                             continue
-                        knee, r_status, bend = trial(pt, nn, rescue=True)
+                        knee, r_status, bend = trial(pt, nn, rescue=True, guided=guided)
                         if knee is not None:
                             used_pt, used_nrm = pt, nn
                             c.locked, c.rescue_depth_limit = True, c.penetration_mm
@@ -2821,12 +3338,17 @@ def generate_deterministic_supports(
         if knee is None and explicit and bridge_ceiling is None:
             # Only the last diameter pass owns bridge fallback and failure accounting.
             return False
-        if knee is None and (is_isl or (explicit and c.role in ("overhang","stability"))):
+        non_island_bridge = explicit and not (v079 and cfg.epic_sparse and cfg.epic_bridges_islands_only)
+        if v080:
+            # Reserve expensive two-ended contacts for mandatory births and load relays.
+            non_island_bridge = explicit and (anchor or load)
+        if knee is None and (is_isl or (non_island_bridge and c.role in ("overhang","stability"))):
             origin_limit = 10 if v075 else 6
-            if explicit and is_isl and len(bridge_origins)<origin_limit:
+            if (explicit or expand_search) and is_isl and len(bridge_origins)<origin_limit:
                 for pt,n in nearby_birth(c):
-                    if (same_skin(pt,n) and compatible_surface(pt,n) and root_clear(c,pt,.15,bridge_top=True)
-                            and not any(math.dist(pt,q)<.012 and n@m>.97 for q,m in bridge_origins)):
+                    if (same_skin(pt,n) and compatible_surface(pt,n)
+                            and root_clear(c,pt,.15 if explicit else min(.16,c.tip_diam),bridge_top=explicit)
+                            and not any(math.dist(pt,q)<(.012 if explicit else .04) and n@m>.97 for q,m in bridge_origins)):
                         bridge_origins.append((pt,n))
                         if len(bridge_origins)==origin_limit:
                             break
@@ -2842,9 +3364,65 @@ def generate_deterministic_supports(
                     proposal = replace(c)
                     bridge = (_route_mini_support_bridge(*args, cfg, proposal, bridge_stats) if cfg.enable_tiered_clearance
                               else _route_mini_support_bridge(*args))
+                    if v076 and isinstance(bridge, BentBridge):
+                        # The legacy router also emits explicit three-piece bridges.
+                        plan = bridges.Proposal(bridge,proposal.bridge_normal,proposal.penetration_mm,0.)
+                        yield from explicit_routes(c,(),c.tip_diam,preplanned=[(plan,pt,normal)])
+                        continue
                     yield pt,normal,bridge,proposal
+                if ordinary_bridges and is_isl:
+                    yield from explicit_routes(c,bridge_origins,min(c.tip_diam,.18))
 
-            for pt,normal,bridge,proposal in (explicit_routes(c,bridge_origins,bridge_ceiling) if explicit else legacy_routes()):
+            def routes():
+                if explicit:
+                    yield from explicit_routes(c, bridge_origins, bridge_ceiling)
+                else:
+                    yield from legacy_routes()
+                # Fallback to birth-plane-guided origins only when standard bridge routes fail.
+                # Plan one guided site at a time so a cheaper foot cannot reorder the birth-plane ranking.
+                if explicit or (ordinary_bridges and not (c.wrist or c.rod)):
+                    ceiling = bridge_ceiling if explicit else min(c.tip_diam, .18)
+                    for site in get_guided_origins():
+                        yield from explicit_routes(c, [site], ceiling)
+                # v0.7.9 Epic sparse fallback: step up to 1.8 layers (0.054 mm) along a flat downward
+                # facet on the exact same birth branch to clear a 90 deg sharp corner (e.g. boot/hem edge).
+                if ((v080 or (v079 and cfg.epic_sparse)) and explicit and is_isl
+                        and c.comp_key is not None):
+                    dz_lim = 1.8 * eff_print_layer
+                    orig = np.asarray(c.birth_origin, float)
+                    ids = np.unique(engine._segment_candidates(
+                        orig - np.array([.25, .25, .02]),
+                        orig + np.array([.25, .25, dz_lim + .01]),
+                    ))
+                    step_sites = []
+                    for fi in ids:
+                        nn = engine.tri_normals[fi]
+                        if nn[2] > -.55:
+                            continue
+                        pt = engine.tri_centroids[fi]
+                        dz_i = float(pt[2] - c.birth_z)
+                        if not (eff_print_layer * 0.85 <= dz_i <= dz_lim):
+                            continue
+                        if math.hypot(float(pt[0] - orig[0]), float(pt[1] - orig[1])) > .24:
+                            continue
+                        if (not compatible_surface(pt, nn) or verify_contact(pt, nn)[2]
+                                or not _birth_match(stack, c.comp_key, orig, pt, dz_lim)
+                                or not root_clear(c, pt, .15, bridge_top=True)):
+                            continue
+                        step_sites.append((float(nn[2]), dz_i, pt, nn))
+                    step_sites.sort(key=lambda row: (row[0], row[1]))
+                    dedup = []
+                    for _, _, pt, nn in step_sites:
+                        if any(math.dist(pt, q) < .03 for q, _ in dedup):
+                            continue
+                        dedup.append((pt, nn))
+                        if len(dedup) >= 6:
+                            break
+                    if dedup:
+                        yield from explicit_routes(c, dedup, bridge_ceiling, max_birth_dz=dz_lim)
+
+            for pt,normal,bridge,proposal in routes():
+                proven = explicit or (v076 and isinstance(bridge, BentBridge))
                 if bridge is None or protected(bridge.p2) or any(
                         _root_gap(bridge.p2, 2*(bridge.radius2 or bridge.radius), other)
                         < (cfg.epic_foot_clearance_mm if explicit else cfg.visible_min_root_clearance_mm)
@@ -2856,36 +3434,26 @@ def generate_deterministic_supports(
                     if cfg.precise_surfaces:
                         if verify_contact(pt,normal)[2] or verify_contact(foot,n_bot)[2]:
                             continue
-                        if not explicit and cfg.enable_micro_rescue and any(
+                        if not proven and face_mask is not None and any(
+                                not allowed_contact(q, nn, "bridge", 2*cone[2], proposal.penetration_mm, cone)
+                                for cone,q,nn in zip(_bridge_cones(bridge),(pt,foot),(normal,n_bot))):
+                            continue
+                        if not proven and cfg.enable_micro_rescue and any(
                                 not engine.safe_micro_cap(q, nn, r, proposal.penetration_mm,
                                      np.subtract(end,a),face_at(q,nn),surfaces)
                                 for (a,end,r,_),q,nn in zip(_bridge_cones(bridge),(pt,foot),(normal,n_bot))
                                 if engine.micro_thickness(q,nn) is not None):
                             continue
                         proposal.bridge = bridge
+                        if v076 and any(not bridges.root_pair_clear(
+                                replace(proposal,point=pt,normal=normal),x,cfg) for x in routed_selected):
+                            continue
                         if bridge_host_key(proposal) is None:
                             continue
                     if (surface_at(foot, n_bot)[0] == "PROTECTED"
                             or index.conflicts(_bridge_members(bridge))):
                         continue
-                    c.bridge_normal = proposal.bridge_normal
-                    c.point, c.normal = pt, normal
-                    c.penetration_mm, c.tip_diam = proposal.penetration_mm, proposal.tip_diam
-                c.bridge = bridge
-                if explicit:
-                    c.bearing_area = certified[id(c)][1]
-                    c.bridge_verified = True
-                    c.locked = True
-                selected_pts.append(c.point)
-                mini_bridges.append(bridge)
-                index.put(-len(mini_bridges), _bridge_members(bridge))
-                route_counts["mini_bridge"] += 1
-                role_counts[c.role] = role_counts.get(c.role,0)+1
-                c.route_status = "mini_bridge"
-                routed_selected.append(c)
-                if c.island_id is not None:
-                    island_anchor_mode[c.island_id] = "mini_bridge"
-                return True
+                return commit_bridge(c,pt,normal,bridge,proposal,proven)
             if not is_isl:
                 c.route_status = "blocked_skipped"
                 return False
@@ -3090,24 +3658,68 @@ def generate_deterministic_supports(
                 route(c)
 
     repaired_pairs = []
-    def repair_pair(target, alternative=None):
+    repaired_single_pins = []
+
+    def validate_and_commit_birth(target, first, neighbor=None, second=None):
+        """Validate staged repairs before mutating either live pin or the support index."""
         nonlocal point_index,indexed
+        staged = [(target, first)] if neighbor is None else [(neighbor, second), (target, first)]
+        if v076:
+            for original, pin in staged:
+                if (not pin.spec or not pin.bearing_area or verify_contact(pin.point,pin.normal)[2]
+                        or not on_birth_branch(original,pin.point)
+                        or not local_repair.connected_birth(engine,surfaces,original,pin.point,pin.normal,face_at)):
+                    return False
+            if neighbor is None and index.conflicts(members(first.spec)):
+                return False
+        if neighbor is not None:
+            slot = next(i for i,x in enumerate(routed_selected) if x is neighbor)
+            route_counts[neighbor.route_status] -= 1
+            vars(neighbor).update(vars(second))
+            selected_pts[slot] = neighbor.point
+            specs[cand_to_spec_idx[id(neighbor)]] = neighbor.spec
+            repaired_pairs.append([target.island_id,neighbor.island_id])
+        else:
+            repaired_single_pins.append(target.island_id)
+        vars(target).update(vars(first))
+        selected_pts.append(target.point)
+        point_index,indexed = None,0
+        cand_to_spec_idx[id(target)] = len(specs)
+        specs.append(target.spec)
+        routed_selected.append(target)
+        for pin,_ in staged:
+            index.put(cand_to_spec_idx[id(pin)], members(pin.spec), True)
+            certified[id(pin)] = pin.spec,pin.bearing_area
+            route_counts[pin.route_status] += 1
+            if v076:
+                island_trials.setdefault(pin.island_id,{}).update(
+                    route=pin.route_status, repair="single" if neighbor is None else "pair",
+                    depth_mm=pin.penetration_mm, early_bearing_area=pin.early_bearing_area,
+                    mature_bearing_area=pin.mature_bearing_area)
+        role_counts["island"] += 1
+        route_counts["blocked_skipped"] -= 1
+        island_anchor_mode[target.island_id] = "plate"
+        failures.pop(target.island_id,None)
+        return True
+
+    def repair_pair(target, alternative=None, *, single=False):
         conflict = [x for x in routed_selected if
-                    _root_gap(target.point,target.tip_diam,x) < cfg.visible_min_root_clearance_mm]
+                    root_gap(target.point,target.tip_diam,x) < cfg.visible_min_root_clearance_mm]
         if alternative is not None and not conflict:
             conflict = [alternative]
-        if (len(conflict)!=1 or target.critical or target.rod
+        if (not conflict or (not single and len(conflict)!=1) or target.critical or target.rod
                 or target.surface not in ("VISIBLE","SOLE","HIDDEN")):
             return
         neighbor = conflict[0]
-        if (not neighbor.spec or neighbor.role!="island" or neighbor.surface not in ("VISIBLE","SOLE","HIDDEN")
+        if single and (target.protection_reason or target.load_critical or target.wrist or not target.comp_key):
+            return
+        if not single and (not neighbor.spec or neighbor.role!="island" or neighbor.surface not in ("VISIBLE","SOLE","HIDDEN")
                 or neighbor.critical or neighbor.rod or neighbor.locked or neighbor.apex
                 or neighbor.footprint or neighbor.micro or id(neighbor) in certified):
             return
-        if v075 and epic74 and (neighbor.tip_diam > .16 or neighbor.plate_area
+        if not single and v075 and epic74 and (neighbor.tip_diam > .16 or neighbor.plate_area
                 or relay.weak(neighbor) or neighbor.comp_key in roots):
             return
-        owner = cand_to_spec_idx[id(neighbor)]
         def solve(pin,private):
             pt,n = pin.point,pin.normal
             if (not _birth_match(stack,pin.comp_key,np.asarray(pin.birth_origin),pt,eff_print_layer)
@@ -3115,11 +3727,16 @@ def generate_deterministic_supports(
                 return None
             face = face_at(pt,n)
             pin.eff_thick = engine.effective_thickness(pt,n)
-            for diameter in ((.16,) if epic74 else (.16,.14)):
+            if v076:
+                _,pin.inset,pin.protection_reason = verify_contact(pt,n)
+                if pin.protection_reason or not on_birth_branch(pin,pt):
+                    return None
+            diameters = (.16,.14) if not epic74 else (.16,.15) if single and not v080 else (.16,)
+            for diameter in diameters:
                 if v075 and epic74 and (diameter > epic_size(pin,pt,n)
                         or verify_contact(pt,n)[2] or not on_birth_branch(pin,pt)):
                     continue
-                if not root_clear(pin,pt,diameter,omit=neighbor):
+                if not root_clear(pin,pt,diameter,omit=None if single else neighbor):
                     continue
                 local = replace(cfg,tip_target_length_mm=1.29,tip_max_length_mm=1.30)
                 pin.tip_diam = diameter
@@ -3139,7 +3756,7 @@ def generate_deterministic_supports(
                         straight_upper_radius=_upper_radius(pin,cfg),wide_search=True,
                         min_departure_dot=cfg.min_normal_departure_dot,tip_mode=tip_mode,
                         penetration=dep,cfg=local,index=private,visible=True,guard=True,
-                        cap_guard=diverges if tip_mode=="selective_dogleg" else None)
+                        cap_guard=diverges if not single and tip_mode=="selective_dogleg" else None)
                     if knee is None:
                         continue
                     sp = pin_spec(pin,pt,n,knee,bend,dep,local)
@@ -3148,14 +3765,39 @@ def generate_deterministic_supports(
                     if ((thin_skin and not engine.safe_micro_cap(pt,n,diameter/2,dep,axis,face,surfaces))
                             or not _checked_path(engine,sp,n,local,True)):
                         continue
-                    area = prove_pin(pin,pt,n,sp)
+                    measured = {} if v076 else None
+                    area = prove_pin(pin,pt,n,sp,measured=measured)
                     if area:
+                        if v076:
+                            if dep <= .010 or dep < pin.penetration_mm:
+                                pin.rescue_depth_limit = dep
+                            credit_pin(pin,area,measured)
                         pin.bearing_area = area
                         pin.penetration_mm,pin.spec,pin.knee_xyz = dep,sp,knee
                         pin.route_status,pin.locked = status,True
                         return pin
             return None
 
+        if single:
+            from itertools import chain
+            sites = chain(local_repair.relocations(engine,surfaces,target,neighbor,face_at),
+                          local_repair.relocations(engine,surfaces,target,neighbor,face_at,tight=True),
+                          nearby_birth(target))
+            seen = []
+            for pt,n in sites:
+                if any(math.dist(pt,q)<.015 for q in seen):
+                    continue
+                if not root_clear(target,pt,.15 if epic74 else .14):
+                    continue
+                seen.append(pt)
+                trial = solve(replace(target,point=pt,normal=n),index)
+                if trial and validate_and_commit_birth(target,trial):
+                    return
+                if len(seen) >= 16:
+                    break
+            return
+
+        owner = cand_to_spec_idx[id(neighbor)]
         # The raster birth may land at the very edge of the disk. Keep the
         # original site first, then allow a sub-0.1 mm walk on this birth only.
         seats = [(target.point,target.normal)]
@@ -3172,38 +3814,18 @@ def generate_deterministic_supports(
             pair = local_repair.plan_pair(tight,neighbor,owner,index,
                 alternatives,solve,
                 cfg.visible_min_root_clearance_mm)
-            if pair:
-                break
-        if pair is None:
-            return
-        # No speculative route touched a live object or support index.
-        first,second = pair
-        route_counts[neighbor.route_status] -= 1
-        slot = next(i for i,x in enumerate(routed_selected) if x is neighbor)
-        vars(target).update(vars(first))
-        vars(neighbor).update(vars(second))
-        selected_pts[slot] = neighbor.point
-        selected_pts.append(target.point)
-        point_index,indexed = None,0
-        specs[owner] = neighbor.spec
-        cand_to_spec_idx[id(target)] = len(specs)
-        specs.append(target.spec)
-        routed_selected.append(target)
-        for pin in (neighbor,target):
-            index.put(cand_to_spec_idx[id(pin)], members(pin.spec), True)
-            certified[id(pin)] = pin.spec,pin.bearing_area
-            route_counts[pin.route_status] += 1
-        role_counts["island"] += 1
-        route_counts["blocked_skipped"] -= 1
-        island_anchor_mode[target.island_id] = "plate"
-        failures.pop(target.island_id,None)
-        repaired_pairs.append([target.island_id,neighbor.island_id])
+            if pair and validate_and_commit_birth(target,pair[0],neighbor,pair[1]):
+                return
 
-    if v074 and cfg.repair_birth_pairs:
+    single_repair = v076 and cfg.enable_v076_single_pin_repair
+    if v074 and (cfg.repair_birth_pairs or single_repair):
         for pin in sorted(refined,key=lambda x:x.birth_area_mm2 or 0.):
             if failures.get(pin.island_id,{}).get("reject_clearance") and not (pin.spec or pin.bridge):
-                repair_pair(pin)
-            if (v075 and epic74 and pin.island_id in failures and not (pin.spec or pin.bridge)
+                if cfg.repair_birth_pairs:
+                    repair_pair(pin)
+                if single_repair and not (pin.spec or pin.bridge):
+                    repair_pair(pin,single=True)
+            if (cfg.repair_birth_pairs and v075 and epic74 and pin.island_id in failures and not (pin.spec or pin.bridge)
                     and not any(_root_gap(pin.point,pin.tip_diam,x)<cfg.visible_min_root_clearance_mm
                                 for x in routed_selected)
                     and pin.comp_key and not pin.protection_reason and not pin.critical):
@@ -3246,11 +3868,483 @@ def generate_deterministic_supports(
             upper = _upper_radius(c, cfg, segmented=bend is not None)
             updated = replace(sp, knee_xyz=knee, standoff_xyz=bend, tip_upper_radius=upper,
                               standoff_radius=_neck(sp.tip_radius, upper) if bend else None)
+            if not allowed_spec(c, c.point, c.normal, updated):
+                index.put(i, old)
+                continue
             index.put(i, members(updated))
             specs[i] = c.spec = updated
             route_counts[c.route_status] -= 1
             route_counts[status] += 1
             c.knee_xyz, c.route_status = knee, status
+
+    # Stage 3b (v0.7.8 A C2-A): Demand-driven reverse column-corridor joint search
+    # for islands that remained unresolved after all primary, C1, rescue, bridge,
+    # and local repair passes. Never mutates already committed supports.
+    if v078 and cfg.enable_v078_corridor_search and tip_mode == "selective_dogleg":
+        routed_by_comp_now: dict[Any, list] = {}
+        for rc in routed_selected:
+            if rc.comp_key is not None and not rc.apex and (rc.spec or rc.bridge_verified):
+                routed_by_comp_now.setdefault(rc.comp_key, []).append(rc)
+
+        unresolved_islands = sorted(
+            (
+                c for c in refined
+                if c.role == "island" and c.spec is None and c.bridge is None
+                and c.island_id in failures and c.island_id not in skipped
+                and c.surface != "PROTECTED" and c.comp_key is not None
+                and not (cfg.on_plate and bed is not None and c.point[2] < bed.knee_min_z)
+                and not any(
+                    _birth_match(stack, c.comp_key, np.asarray(c.birth_origin), rc.point, eff_print_layer)
+                    for rc in routed_by_comp_now.get(c.comp_key, ())
+                )
+            ),
+            key=lambda x: (float(x.birth_z), int(x.island_id)),
+        )
+        if unresolved_islands:
+            corridor_map = corridor_search.CorridorMap(stack, engine, bed, cfg)
+
+        def _corridor_sites(c):
+            sites = []
+            origin_arr = np.asarray(c.birth_origin, dtype=np.float64)
+
+            def add_site(pt, n, *, check_conn=False):
+                lbl, _, rsn = verify_contact(pt, n)
+                if lbl != c.surface or rsn:
+                    return
+                if not _birth_match(stack, c.comp_key, origin_arr, pt, eff_print_layer):
+                    return
+                if check_conn and not (on_birth_branch(c, pt)
+                                       and local_repair.connected_birth(engine, surfaces, c, pt, n, face_at)):
+                    return
+                if any(math.dist(pt, q) < .04 and float(np.dot(n, m)) > .985 for q, m in sites):
+                    return
+                sites.append((pt, n))
+
+            add_site(c.point, c.normal, check_conn=False)
+            if cfg.enable_v078_corridor_multisite and len(sites) < cfg.corridor_max_sites:
+                if cfg.enable_birth_plane_guided_search:
+                    def _elig(pt, n):
+                        lbl, _, rsn = verify_contact(pt, n)
+                        return (lbl == c.surface and not rsn
+                                and _birth_match(stack, c.comp_key, origin_arr, pt, eff_print_layer)
+                                and root_clear(c, pt, min(.14, c.tip_diam)))
+                    depth_hint = min(c.penetration_mm, cfg.visible_edge_depth) if ordinary_bridges else c.penetration_mm
+                    for pt, n in guided_birth_sites(engine, surfaces, stack, bed, c, eff_print_layer,
+                                                    face_at, _elig, depth_hint):
+                        add_site(pt, n, check_conn=True)
+                        if len(sites) >= cfg.corridor_max_sites:
+                            break
+                if len(sites) < cfg.corridor_max_sites:
+                    for pt, n in nearby_birth(c):
+                        add_site(pt, n, check_conn=True)
+                        if len(sites) >= cfg.corridor_max_sites:
+                            break
+            return sites[:cfg.corridor_max_sites]
+
+        def _rescue_island_corridor(c):
+            if not corridor_budget.can_attempt():
+                corridor_budget.budget_exhausted_count += 1
+                return False
+            sites = _corridor_sites(c)
+            if not sites:
+                return False
+            corridor_budget.islands_attempted += 1
+            pil_r = c.pillar_diam * 0.5
+            kz_min_base = max(
+                bed.knee_min_z if bed is not None else -math.inf,
+                plate_z + 1.15,
+            )
+            max_limit = min(2.2, cfg.tip_max_length_mm)
+            search_r = min(
+                cfg.route_search_max_xy_mm,
+                max_limit - corridor_search.TIP_OVERLAP_MM + cfg.arm_max_xy_mm + .10
+                + (.48 if len(sites) > 1 else 0.),
+            )
+            corridor_xy = corridor_search.sample_corridor_xy(
+                corridor_map,
+                c.point[:2],
+                max(kz_min_base, float(c.point[2]) - cfg.route_search_max_dz_mm),
+                float(c.point[2]) - .25,
+                search_r,
+                pil_r,
+                plate_z,
+                index,
+                cfg,
+                adaptive=cfg.enable_v078_adaptive_column_map,
+                budget=corridor_budget,
+            )
+            if not corridor_xy:
+                island_trials.setdefault(c.island_id, {})["corridor"] = {"status": "no_corridor_xy"}
+                return False
+
+            tip_cache = {}
+            buckets_steep: dict[tuple[int, int, int], Any] = {}
+            buckets_short: dict[tuple[int, int, int], Any] = {}
+            t_solve0 = time.perf_counter()
+            base_local_cfg = _contact_cfg(c, cfg)
+            if epic74:
+                base_local_cfg = replace(base_local_cfg, visible_max_cap_depth_mm=cfg.visible_max_cap_depth_mm)
+            load_flag = bool(cfg.enable_branch_reinforcement and c.load_critical)
+            funnel = dict(
+                surface=c.surface,
+                load_critical=bool(c.load_critical),
+                sites=len(sites),
+                cxy=len(corridor_xy),
+                cxy_adp=sum(not p.legacy_clear for p in corridor_xy),
+                tips_tried=0,
+                tips_ok=0,
+                h_ok=0,
+                arm_ok=0,
+            )
+
+            for site_idx, (pt, n) in enumerate(sites):
+                face = face_at(pt, n)
+                if face is None:
+                    continue
+                eff_thick = engine.effective_thickness(pt, n)
+                thin_skin = engine.micro_thickness(pt, n) is not None
+                is_visible = bool(epic74 or thin_skin or c.surface == "VISIBLE")
+                site_base_diam = _limit_tip(c, c.tip_diam, cfg)
+                if epic74:
+                    site_base_diam = min(site_base_diam, epic_size(c, pt, n))
+                elif cfg.adaptive and c.surface != "VISIBLE":
+                    site_inset = surface_at(pt, n)[1]
+                    allowed_d = (cfg.heavy_tip_diam
+                                 if heavy_site(replace(c, normal=n, inset=site_inset, eff_thick=eff_thick))
+                                 else cfg.secondary_diam)
+                    site_base_diam = min(site_base_diam, allowed_d)
+
+                # Build ordered (is_rescue, diam, dep, local_cfg) tiers without widening policies.
+                tiers = []
+                std_candidates = (site_base_diam, min(site_base_diam, .20), min(site_base_diam, .16)) if not is_visible else (site_base_diam, min(site_base_diam, .16))
+                std_diams = list(dict.fromkeys(
+                    d for d in std_candidates
+                    if d >= .14 - 1e-9
+                ))
+                for d in std_diams:
+                    if not root_clear(c, pt, d):
+                        continue
+                    cand_d = replace(c, point=pt, normal=n, tip_diam=d, eff_thick=eff_thick)
+                    cand_d.penetration_mm = min(_depth(cand_d, cfg), _surface_depth(cand_d, cfg))
+                    if cfg.visible_depth_override is not None and c.surface == "VISIBLE":
+                        cand_d.penetration_mm = min(cand_d.penetration_mm, cfg.visible_depth_override)
+                    for dep in _retry_depths(cand_d, cfg):
+                        if dep <= 0:
+                            continue
+                        tiers.append((False, d, dep, base_local_cfg))
+
+                if is_visible and not c.load_critical:
+                    rescue_cfg = replace(
+                        base_local_cfg,
+                        visible_max_departure_deg=min(20., cfg.rescue_departure_deg),
+                    )
+                    for d in relay.rescue_sizes(site_base_diam, epic74, reliable=v080):
+                        if epic74 and d > epic_size(c, pt, n):
+                            continue
+                        if not root_clear(c, pt, d):
+                            continue
+                        for dep in relay.rescue_depths(cfg.visible_depth_override):
+                            if dep <= 0 or dep > _depth(replace(c, point=pt, normal=n, tip_diam=d), cfg):
+                                continue
+                            tiers.append((True, d, dep, rescue_cfg))
+
+                for is_rescue, diam, dep, local_cfg in tiers:
+                    tip_r = diam * 0.5
+                    entered = pt - dep * n
+                    exit_cfg = local_cfg
+                    if is_rescue and epic74:
+                        lim = local_cfg.visible_max_cap_depth_mm
+                        hit = engine.ray_hit_face(pt, -n, t_min=1e-6, max_dist=lim + .002)
+                        if hit and engine.tri_normals[hit[1]] @ n < 0:
+                            exit_cfg = replace(local_cfg, visible_max_cap_depth_mm=hit[0] - .002)
+
+                    allowed_axes = None
+                    cap_guard_fn = None
+                    if is_rescue:
+                        if thin_skin:
+                            def _safe_ex(ax, _pt=pt, _n=n, _r=tip_r, _d=dep, _f=face, _deg=exit_cfg.visible_max_departure_deg):
+                                return engine.safe_micro_cap(_pt, _n, _r, _d, ax, _f, surfaces, max_departure_deg=_deg)
+                        else:
+                            def _safe_ex(ax, _ent=entered, _r=tip_r, _d=dep, _n=n, _cfg=exit_cfg):
+                                return _cap_ok(_ent, _ent + ax, _r, _d, _n, _cfg)
+                        allowed_axes = [ax for ax in _rescue_axes(n, tip_r, dep, exit_cfg) if _safe_ex(ax)]
+                        if not allowed_axes:
+                            continue
+                        cap_guard_fn = lambda path, _fn=_safe_ex, _ent=entered: _fn(np.subtract(path.tip_end, _ent))
+                    elif thin_skin:
+                        allowed_axes = [
+                            ax for ax in engine.micro_axes(pt, n, tip_r, dep, face, surfaces)
+                            if _cap_ok(entered, entered + ax, tip_r, dep, n, exit_cfg)
+                        ]
+                        if not allowed_axes:
+                            continue
+                        cap_guard_fn = lambda path, _pt=pt, _n=n, _r=tip_r, _d=dep, _f=face: engine.safe_micro_cap(
+                            _pt, _n, _r, _d, np.subtract(path.tip_end, _pt - _d * _n), _f, surfaces
+                        )
+
+                    axes = corridor_search.steered_exit_axes(
+                        n, corridor_xy, pt[:2], tip_r, dep, exit_cfg,
+                        max_axes=36 if allowed_axes is None else max(cfg.corridor_max_axes * 3, 24),
+                        allowed_axes=allowed_axes,
+                        visible=is_visible,
+                    )
+                    if not axes:
+                        continue
+                    lengths = corridor_search.candidate_tip_lengths(local_cfg, max_lengths=cfg.corridor_max_lengths)
+                    upper_seg = _upper_radius(replace(c, tip_diam=diam), cfg, segmented=True)
+                    neck_r = _neck(tip_r, upper_seg, load_flag)
+                    gap = max(local_cfg.tip_min_hard_clearance_mm, local_cfg.tip_safe_clearance_mm)
+                    kz_min = max(kz_min_base, float(pt[2]) - cfg.route_search_max_dz_mm)
+
+                    clear_axes_found = 0
+                    for ax in axes:
+                        ax_had_clear = False
+                        for tlen in lengths:
+                            b_arr = entered + (tlen - corridor_search.TIP_OVERLAP_MM) * ax
+                            tip_end = b_arr + corridor_search.TIP_OVERLAP_MM * ax
+                            ckey = (
+                                site_idx,
+                                int(is_visible),
+                                round(diam, 4),
+                                round(dep, 4),
+                                round(tlen, 4),
+                                tuple(round(float(v), 4) for v in ax),
+                            )
+                            ok_tip = tip_cache.get(ckey)
+                            if ok_tip is None:
+                                funnel["tips_tried"] += 1
+                                ok_tip = (
+                                    (not is_visible or _cap_ok(entered, tip_end, tip_r, dep, n, exit_cfg))
+                                    and not index.conflicts([Member(entered, tip_end, tip_r, neck_r)])
+                                    and _segment_clear_in_volume(entered, b_arr, stack, steps=4, start_step=2, vol_key="solid_3d")
+                                    and cone_clear(engine, entered, tip_end, tip_r, neck_r, gap, (pt, n))
+                                )
+                                tip_cache[ckey] = ok_tip
+                                if ok_tip:
+                                    funnel["tips_ok"] += 1
+                            if not ok_tip:
+                                continue
+                            ax_had_clear = True
+
+                            # Combine global sampled corridors with 3 forward-aligned probes directly below/ahead of b_arr.
+                            local_cxys = list(enumerate(corridor_xy))
+                            ax_xy = np.array([ax[0], ax[1]], dtype=np.float64)
+                            ax_xy_n = float(np.linalg.norm(ax_xy))
+                            u_xy = ax_xy / ax_xy_n if ax_xy_n > 1e-6 else np.zeros(2)
+                            probe_base_idx = len(corridor_xy)
+                            for p_i, s_fwd in enumerate((0.0, 0.8, 1.8)):
+                                if s_fwd > 0.0 and ax_xy_n <= 1e-6:
+                                    continue
+                                px_f = float(b_arr[0]) + s_fwd * float(u_xy[0])
+                                py_f = float(b_arr[1]) + s_fwd * float(u_xy[1])
+                                probed = corridor_map.probe_xy(
+                                    px_f, py_f, pil_r, plate_z, kz_min, index, cfg,
+                                    adaptive=cfg.enable_v078_adaptive_column_map,
+                                )
+                                if probed is not None:
+                                    local_cxys.append((probe_base_idx + p_i, probed))
+
+                            for cxy_idx, cxy in local_cxys:
+                                kz_max = min(cxy.z_clear, float(b_arr[2]) - .25)
+                                if kz_max < kz_min:
+                                    continue
+                                delta_xy = np.array([cxy.x - float(b_arr[0]), cxy.y - float(b_arr[1])], dtype=np.float64)
+                                h_lo = float(b_arr[2]) - kz_max
+                                h_hi = float(b_arr[2]) - kz_min
+                                intervals = corridor_search.feasible_h_intervals(delta_xy, ax, h_lo, h_hi, local_cfg)
+                                if not intervals:
+                                    continue
+                                funnel["h_ok"] += 1
+                                q = float(math.hypot(delta_xy[0], delta_xy[1]))
+                                bkey = (int(is_rescue), site_idx, cxy_idx)
+                                for h in corridor_search.sample_interval_heights(intervals, q, cfg.arm_review_length_mm):
+                                    kz = float(b_arr[2]) - h
+                                    knee = np.array([cxy.x, cxy.y, kz], dtype=np.float64)
+                                    xy_all = float(math.hypot(cxy.x - float(pt[0]), cxy.y - float(pt[1])))
+                                    dz_all = float(pt[2]) - kz
+                                    if xy_all > cfg.route_search_max_xy_mm or dz_all > cfg.route_search_max_dz_mm or dz_all <= 0:
+                                        continue
+                                    # Compute exact writer arm_start (-0.05 mm pullback along arm) for voxel + SupportIndex prefilters.
+                                    d_arm = math.hypot(q, h)
+                                    arm_start = b_arr - (corridor_search.ARM_PULLBACK_MM / max(d_arm, 1e-9)) * (knee - b_arr)
+                                    # Fast conservative swept-tube voxel prefilter on arm & solid-axis before consuming path budget.
+                                    if not corridor_map.arm_envelope_clear_voxel(
+                                            arm_start, knee,
+                                            neck_r + cfg.arm_safe_clearance_mm,
+                                            upper_seg + cfg.arm_safe_clearance_mm,
+                                            steps=7):
+                                        continue
+                                    if not cxy.legacy_clear and not corridor_map.column_axis_clear_in_solid(
+                                            cxy.x, cxy.y, kz, plate_z + 1.0):
+                                        continue
+                                    # Pre-filter SupportIndex conflicts before bucket pruning so conflicting arms never crowd out clean ones.
+                                    if index.conflicts([
+                                        Member(arm_start, knee, neck_r, upper_seg),
+                                        Member(knee, knee, pil_r * 1.04),
+                                        Member(knee, (cxy.x, cxy.y, plate_z + 1.0), pil_r),
+                                    ]):
+                                        continue
+                                    funnel["arm_ok"] += 1
+                                    arm_len = d_arm + corridor_search.ARM_PULLBACK_MM
+                                    gap_tier = 0 if cxy.pillar_gap >= cfg.preferred_pillar_gap_mm else (1 if cxy.pillar_gap >= cfg.minimum_pillar_gap_mm else 2)
+                                    # Prefer contacts whose entered cap reaches the exact birth print plane z0.
+                                    z0_need = (bed.bed_z + (math.floor((c.birth_z - bed.bed_z) / eff_print_layer - .5 + 1e-8) + 1.5) * eff_print_layer
+                                               if bed is not None and c.birth_z is not None else float(pt[2]))
+                                    reaches_z0 = 0 if (float(pt[2]) - dep * float(n[2]) + tip_r * math.sqrt(max(0.0, 1.0 - float(n[2]) ** 2))) >= z0_need - 1e-4 else 1
+                                    over_rev = 1 if arm_len > cfg.arm_review_length_mm else 0
+                                    base_score = (int(is_rescue), reaches_z0, over_rev, gap_tier, site_idx, -round(dep, 4))
+                                    tie = (round(cxy.x, 4), round(cxy.y, 4), round(kz, 4))
+                                    steep_score = (*base_score, -round(h, 4) if over_rev == 0 else round(arm_len, 4), *tie)
+                                    short_score = (*base_score, round(arm_len, 4), *tie)
+                                    payload = (
+                                        site_idx, pt, n, eff_thick, thin_skin, is_visible,
+                                        is_rescue, diam, dep, exit_cfg, tuple(b_arr), tuple(knee),
+                                        cxy, cap_guard_fn,
+                                    )
+                                    prev_st = buckets_steep.get(bkey)
+                                    if prev_st is None or steep_score < prev_st[0]:
+                                        buckets_steep[bkey] = (steep_score, *payload)
+                                    prev_sh = buckets_short.get(bkey)
+                                    if prev_sh is None or short_score < prev_sh[0]:
+                                        buckets_short[bkey] = (short_score, *payload)
+                        if ax_had_clear:
+                            clear_axes_found += 1
+                            if clear_axes_found >= cfg.corridor_max_axes:
+                                break
+
+            # Interleave 1 steepest (overhang-clearing) and 1 shortest (floor-clearing) per distinct
+            # (mode, site, corridor_xy) bucket so path/seat budgets cover both geometry regimes.
+            from itertools import zip_longest
+            combined_buckets = []
+            for bkey in sorted(set(buckets_steep) | set(buckets_short)):
+                pair = []
+                st = buckets_steep.get(bkey)
+                sh = buckets_short.get(bkey)
+                if st is not None:
+                    pair.append(st)
+                if sh is not None and (st is None or sh[11:13] != st[11:13]):
+                    pair.append(sh)
+                if pair:
+                    combined_buckets.append(pair)
+            ordered_buckets = sorted(combined_buckets, key=lambda b: b[0][0])
+            proposals = [row for group in zip_longest(*ordered_buckets) for row in group if row is not None]
+
+            corridor_budget.corridor_solver_ms += (time.perf_counter() - t_solve0) * 1000.0
+            if not proposals:
+                island_trials.setdefault(c.island_id, {})["corridor"] = dict(status="no_algebraic_candidates", **funnel)
+                return False
+
+            isl_paths = 0
+            isl_seats = 0
+            path_rej = Counter()
+            failed_seat_sites: set[tuple[int, float, float]] = set()
+            for (
+                _, site_idx, pt, n, eff_thick, thin_skin, is_visible, is_rescue, diam, dep,
+                local_cfg, bend_tup, knee_tup, cxy, cap_guard_fn,
+            ) in proposals:
+                if (corridor_budget.remaining_path_for_island(isl_paths) <= 0
+                        or corridor_budget.remaining_seat_for_island(isl_seats) <= 0):
+                    corridor_budget.budget_exhausted_count += 1
+                    break
+                seat_site_key = (site_idx, round(diam, 4), round(dep, 4))
+                if seat_site_key in failed_seat_sites:
+                    continue
+                cand = replace(
+                    c, point=pt, normal=n, tip_diam=diam, penetration_mm=dep,
+                    eff_thick=eff_thick, micro=thin_skin,
+                )
+                sp = pin_spec(cand, pt, n, knee_tup, bend_tup, dep, local_cfg)
+                path = SupportPath.resolve(sp)
+                if not (local_cfg.tip_min_length_mm - 1e-6 <= path.length <= min(2.2, local_cfg.tip_max_length_mm) + 1e-6):
+                    continue
+                if not arm_valid(sp, local_cfg):
+                    continue
+                if cap_guard_fn is not None and not cap_guard_fn(path):
+                    continue
+                if index.conflicts(members(sp)):
+                    continue
+
+                t_geom = time.perf_counter()
+                isl_paths += 1
+                corridor_budget.path_checks_used += 1
+                ok_path = _checked_path(engine, sp, n, local_cfg, is_visible, rejects=path_rej)
+                corridor_budget.corridor_geometry_ms += (time.perf_counter() - t_geom) * 1000.0
+                if not ok_path:
+                    continue
+
+                t_seat = time.perf_counter()
+                isl_seats += 1
+                corridor_budget.seat_checks_used += 1
+                measured = {}
+                area = prove_pin(cand, pt, n, sp, strong=False, measured=measured, check_cap=is_visible)
+                corridor_budget.corridor_seat_ms += (time.perf_counter() - t_seat) * 1000.0
+                if area <= 0:
+                    failed_seat_sites.add(seat_site_key)
+                    continue
+
+                # Atomic commit: freeze exact spec and guard index entry.
+                cand.spec = sp
+                cand.knee_xyz = knee_tup
+                cand.route_status = "elbow"
+                cand.locked = True
+                cand.bearing_area = area
+                if is_rescue or dep < c.penetration_mm:
+                    cand.rescue_depth_limit = dep
+                credit_pin(cand, area, measured)
+                vars(c).update(vars(cand))
+                selected_pts.append(c.point)
+                point_index, indexed = None, 0
+                spec_idx = len(specs)
+                cand_to_spec_idx[id(c)] = spec_idx
+                specs.append(sp)
+                routed_selected.append(c)
+                index.put(spec_idx, members(sp), True)
+                certified[id(c)] = sp, area
+                corridor_checks[c.island_id] = dict(
+                    spec=sp,
+                    point=c.point.copy(),
+                    normal=c.normal.copy(),
+                    local_cfg=local_cfg,
+                    is_visible=is_visible,
+                    is_rescue=is_rescue,
+                    is_micro=thin_skin,
+                    adaptive_bypass=not cxy.legacy_clear,
+                    area=area,
+                )
+                route_counts["elbow"] = route_counts.get("elbow", 0) + 1
+                role_counts["island"] = role_counts.get("island", 0) + 1
+                if route_counts.get("blocked_skipped", 0) > 0:
+                    route_counts["blocked_skipped"] -= 1
+                island_anchor_mode[c.island_id] = "plate"
+                failures.pop(c.island_id, None)
+                corridor_budget.islands_rescued += 1
+                corridor_budget.rescued_island_ids.append(c.island_id)
+                if not cxy.legacy_clear:
+                    corridor_budget.adaptive_bypass_accepted += 1
+                island_trials.setdefault(c.island_id, {})["corridor"] = dict(
+                    status="rescued",
+                    site_index=site_idx,
+                    is_rescue=is_rescue,
+                    adaptive_bypass=not cxy.legacy_clear,
+                    path_checks=isl_paths,
+                    seat_checks=isl_seats,
+                    area_mm2=round(float(area), 6),
+                    **funnel,
+                )
+                return True
+
+            island_trials.setdefault(c.island_id, {})["corridor"] = dict(
+                status="failed",
+                candidates=len(proposals),
+                path_checks=isl_paths,
+                path_rejects=dict(path_rej),
+                seat_checks=isl_seats,
+                **funnel,
+            )
+            return False
+
+        for c in unresolved_islands:
+            _rescue_island_corridor(c)
 
     excluded_keys = set()
     for isl in islands:
@@ -3317,7 +4411,8 @@ def generate_deterministic_supports(
                     li,ck = _point_to_component_key(point,stack)
                     c = SupportCandidate(point,normal,"birth_ring",engine.effective_thickness(point,normal),
                                          layer_idx=li,comp_key=ck, island_id=seed.island_id,
-                                         critical_birth=seed.critical_birth, terminal_birth=seed.terminal_birth)
+                                         critical_birth=seed.critical_birth, terminal_birth=seed.terminal_birth,
+                                          primary_birth=seed.primary_birth)
                     grade(c)
                     placed = False
                     if cfg.enable_proactive_hidden_anchors and heavy_site(c):
@@ -3410,7 +4505,40 @@ def generate_deterministic_supports(
                                      early=sum(a["actual_dz"] <= .60 for a in aux) + len(reused),
                                      first_aux_dz=min((a["actual_dz"] for a in aux), default=None)))
 
+    # Keep the legacy blade detector first. A small branch may be a real blade.
+    small_windows = []
+    if v080 and cfg.enable_small_birth_branches:
+        blade_seeds = {w["island"] for w in blade_births}
+        for seed in refined:
+            if not seed.primary_birth or seed.island_id in ring_ids | blade_seeds:
+                continue
+            peak = _build_descendant_area_at_dz(stack, seed.comp_key, 1.) or 0.
+            if peak < .12:
+                continue
+            anchors = [seed] if seed.spec or seed.bridge_verified else []
+            attempted = []
+            for layer, _, options in edge_windows(engine, np.asarray(seed.birth_origin), eff_print_layer):
+                if len(anchors) >= 3:
+                    break
+                while options and len(anchors) < 3:
+                    def spacing(pair):
+                        pt,n = pair
+                        return min((math.dist(pt,a.point) for a in anchors), default=1.), -n[2]
+                    pt,n = options.pop(max(range(len(options)), key=lambda i: spacing(options[i])))
+                    if (_too_close(pt,cfg.small_birth_spacing_mm) or not on_birth_branch(seed,pt)
+                            or any(math.dist(pt,q)<.025 for q in attempted)):
+                        continue
+                    attempted.append(pt)
+                    li,ck = _point_to_component_key(pt, stack)
+                    aux = SupportCandidate(pt,n,"birth_ring",engine.effective_thickness(pt,n),
+                        layer_idx=li,comp_key=ck,island_id=seed.island_id,primary_birth=True,locked=True)
+                    grade(aux)
+                    if route(aux):
+                        anchors.append(aux)
+            small_windows.append((seed,peak,anchors))
+
     rod_gaps = []
+    rod_relocations = []
 
     def rod_sites(info,rod_idx):
         yield from _rod_contacts(engine,info,rod_idx)
@@ -3419,18 +4547,29 @@ def generate_deterministic_supports(
             for offset in (.25,.125,.375):
                 yield from _rod_contacts(engine,info,rod_idx+offset)
 
+    def rod_sections(info):
+        yield info
+        if v080 and cfg.enable_rod_z_search:
+            yield from neighbouring_rod_sections(stack,info)
+
     def route_rods():
         for island_id, targets in rods.items():
             for rod_idx, info in enumerate(targets):
-                key = (info.layer_idx, info.label_id)
-                for pt, normal in rod_sites(info,rod_idx):
-                    if _point_to_component_key(pt, stack)[1] != key:
+                for section in rod_sections(info):
+                    key = (section.layer_idx, section.label_id)
+                    for pt, normal in rod_sites(section,rod_idx):
+                        if _point_to_component_key(pt, stack)[1] != key:
+                            continue
+                        c = SupportCandidate(pt, normal, "rod", rod=True, layer_idx=key[0], comp_key=key,
+                                             island_id=island_id)
+                        grade(c)
+                        if route(c):
+                            if section is not info:
+                                rod_relocations.append(dict(island=island_id, dz=float(section.z-info.z)))
+                            break
+                    else:
                         continue
-                    c = SupportCandidate(pt, normal, "rod", rod=True, layer_idx=key[0], comp_key=key,
-                                         island_id=island_id)
-                    grade(c)
-                    if route(c):
-                        break
+                    break
                 else:
                     rod_gaps.append({"island_id": island_id, "z": float(info.z)})
     
@@ -3450,6 +4589,7 @@ def generate_deterministic_supports(
                     seam_tracks.append((wing["island"], aux["side"], samples))
     blade_ids = {w["island"] for w in blade_births}
     blade_keys = {seed.comp_key for seed in refined if seed.island_id in blade_ids}
+    lip_candidates = []
     if cfg.enable_three_class_thin_edge:
         retained_edges = []
         ridge_points = [p for _, _, samples in seam_tracks for p, _ in samples]
@@ -3458,6 +4598,11 @@ def generate_deterministic_supports(
             blade = birth_branch.get(c.comp_key) in blade_keys or bool(
                 ridge_tree and ridge_tree.query_ball_point(c.point, 1.2))
             kind = engine.thin_edge_class(c.point, c.normal, blade_branch=blade)
+            if (v080 and cfg.enable_continuous_birth_edges and not blade and
+                    c.comp_key is not None and c.comp_key not in excluded_keys):
+                root = birth_branch.get(c.comp_key)
+                if root is not None and c.point[2] <= stack["components"][root].z+1.5:
+                    lip_candidates.append(replace(c))
             if kind == "relief":
                 withdrawn += 1
                 if c.normal[2] <= cfg.visible_overhang_nz_threshold:
@@ -3469,11 +4614,98 @@ def generate_deterministic_supports(
         edges = retained_edges
         regular.sort(key=lambda c: c.point[2])
 
+    lip_tracks = []
+    lip_seeds = set()
+    if v080 and cfg.enable_continuous_birth_edges:
+        # Coarse overhang filters can discard an entire leading bevel. Sample the
+        # elongated first slice independently of both the relief and normal pools.
+        for seed in refined:
+            key = seed.comp_key
+            if key is None or key in excluded_keys or key in blade_keys or key in lip_seeds:
+                continue
+            info = stack["components"][key]
+            sites = project_birth_edge(engine,stack,info,cfg.birth_edge_span_mm)
+            if len(sites) < 3:
+                continue
+            track = []
+            for x,pt,n in sites:
+                if exact_key(pt) != key:
+                    continue
+                pin = SupportCandidate(pt,n,"birth_ring",layer_idx=key[0],comp_key=key,
+                                       island_id=seed.island_id,primary_birth=True)
+                track.append((x,pin))
+            if len(track)>=3:
+                lip_tracks.append(track)
+                lip_seeds.add(key)
+
+    if lip_candidates or lip_tracks:
+        def shell_at(pin):
+            face = face_at(pin.point, pin.normal)
+            return None if face is None else surfaces.shell_id[face]
+        lip_tracks.extend(continuous_birth_edges(lip_candidates, birth_branch, shell_at,
+                                                 min_span=cfg.birth_edge_span_mm))
+
+    def lip_distances(track):
+        # Only contacts active by this sample's exposure on the same skin count.
+        distances = []
+        for x,c in track:
+            root = birth_branch.get(c.comp_key)
+            distances.append(min((math.dist(q.point,c.point) for q in routed_selected
+                if (q.spec or q.bridge_verified) and q.point[2] <= c.point[2]+eff_print_layer
+                and birth_branch.get(q.comp_key)==root and math.dist(q.point,c.point) <= 2*cfg.birth_edge_span_mm
+                and same_front(c.point,c.normal,root,q.point,q.normal,root)
+                and shell_at(c) is not None and shell_at(c)==shell_at(q)), default=math.inf))
+        return distances
+
+    lip_trials = 0
+    lip_pins = []
+    for track in lip_tracks:
+        attempted = set()
+        while lip_trials < 48 and len(attempted) < 18:
+            distances = lip_distances(track)
+            options = [(d,-pin.point[2],i) for i,(d,(_,pin)) in enumerate(zip(distances,track))
+                       if i not in attempted and d > cfg.birth_edge_span_mm/2]
+            if not options:
+                break
+            _,_,i = max(options)
+            attempted.add(i)
+            pin = track[i][1]
+            if _too_close(pin.point, .60):
+                continue
+            lip_trials += 1
+            pin.locked = True
+            pin.eff_thick = engine.effective_thickness(pin.point,pin.normal)
+            grade(pin)
+            if route(pin):
+                lip_pins.append(pin)
+                if pin.role == "birth_ring":
+                    for w in ring_windows:
+                        if w["island"] == pin.island_id:
+                            w["early"] += int(pin.point[2]-w["birth_z"] <= 33*eff_print_layer)
+                            w["total"] += 1
+                    for seed,_,anchors in small_windows:
+                        if seed.island_id == pin.island_id:
+                            anchors.append(pin)
+
     buckets = {}
     def tally(pt, reason):
         if cfg.adaptive:
             buckets.setdefault(int((pt[2]-engine.z_min)//3)*3, Counter())[reason] += 1
 
+    if face_mask is not None and np.any(surfaces.user_sacrificial):
+        marked, normals = _downsample_downward_candidates(
+            engine, -.35, .25, face_filter=surfaces.user_sacrificial)
+        for i in np.argsort(marked[:,2], kind="stable"):
+            pt, n = marked[i], normals[i]
+            if _too_close(pt, .90):
+                continue
+            li,key = _point_to_component_key(pt, stack)
+            if key is None or key in excluded_keys or resolve_policy(pt,n,"hidden_anchor").kind != "sacrificial":
+                continue
+            pin = SupportCandidate(pt,n,"hidden_anchor",engine.effective_thickness(pt,n),
+                                   layer_idx=li,comp_key=key,locked=True)
+            grade(pin)
+            route(pin)
     if cfg.enable_proactive_hidden_anchors and surfaces is not None:
         # Search the whole downward pool, including regions outside the overhang front.
         occupied = set()
@@ -3982,6 +5214,7 @@ def generate_deterministic_supports(
                 # Changing penetration can push an existing overlap past the cap.
                 try:
                     clear = (arm_valid(upgraded, cfg, arm_rejects)
+                             and allowed_spec(proposed, ac.point, ac.normal, upgraded)
                              and not index.conflicts(members(upgraded), sp_idx)
                              and _checked_path(engine, upgraded, ac.normal, _contact_cfg(proposed,cfg), ac.surface == "VISIBLE"))
                 except ValueError:
@@ -4297,6 +5530,20 @@ def generate_deterministic_supports(
         for key,info,active,shares in _load_layers(comps,late_contacts,cfg,updates=updates):
             if key in risks and place_relay(key,info,active,shares,late=True):
                 stability_added += 1
+    # A lower branch may have acquired new anchors since the birth pass.
+    # Recheck the whole proposal before pruning, in ascending build order.
+    if pending_hosts:
+        for pin in sorted(refined, key=lambda c: c.point[2]):
+            if pin.island_id not in pending_hosts or pin.spec or pin.bridge or pin.island_id not in failures:
+                continue
+            record = island_trials[pin.island_id]
+            before = bridge_stats.copy()
+            for row in explicit_routes(pin,(),pin.tip_diam,preplanned=pending_hosts[pin.island_id],retry=True):
+                commit_bridge(pin,*row,proven=True)
+                failures.pop(pin.island_id,None)
+                route_counts["blocked_skipped"] -= 1
+                record["route"] = pin.route_status
+            record["host_retry_rejects"] = dict(bridge_stats-before)
     checks = []
     if cfg.enable_moment_envelope_check or cfg.enable_global_redundancy_pruning:
         # Backdated reinforcements also affect earlier layers and siblings.
@@ -4381,13 +5628,58 @@ def generate_deterministic_supports(
     invalid_footprints = set(inboard_checks)
     confirmed_apex = {}
     invalid_apex = set(apex_checks)
-    if inboard_checks or apex_checks:
+    confirmed_corridor = {}
+    invalid_corridor = set(corridor_checks)
+    corridor_reproof_errors = []
+    if inboard_checks or apex_checks or corridor_checks:
         final_index = SupportIndex()
         for i,sp in enumerate(specs):
             final_index.put(i,members(sp))
         for i,b in enumerate(mini_bridges,1):
             final_index.put(-i,_bridge_members(b))
         for i,(c,sp) in enumerate(zip(owners,specs)):
+            if c.island_id in corridor_checks and c.spec is not None:
+                rec = corridor_checks[c.island_id]
+                orig_sp = rec["spec"]
+                local_c = rec["local_cfg"]
+                path_c = SupportPath.resolve(sp)
+                lbl_c, _, rsn_c = verify_contact(c.point, c.normal)
+                geom_ok = (sp == orig_sp == c.spec
+                           and np.array_equal(c.point, rec["point"])
+                           and np.array_equal(c.normal, rec["normal"])
+                           and local_c.tip_min_length_mm - 1e-6 <= path_c.length <= min(2.2, local_c.tip_max_length_mm) + 1e-6)
+                conflict_ok = not final_index.conflicts(members(sp), skip=i)
+                # Re-verify seat_area directly, bypassing TopSeatCache.
+                reproved = 0.0
+                if geom_ok and conflict_ok and root_clear(c, c.point, c.tip_diam) and lbl_c == c.surface and not rsn_c:
+                    if _checked_path(engine, sp, c.normal, local_c, rec.get("is_visible", True)) and _birth_match(
+                            stack, c.comp_key, np.asarray(c.birth_origin), c.point, eff_print_layer):
+                        reproved = seat_area(
+                            engine, surfaces, bed, eff_print_layer, cfg, c.point, c.normal,
+                            face_at(c.point, c.normal),
+                            (sp.contact_xyz, path_c.tip_end, sp.tip_radius, path_c.neck),
+                            birth_z=c.birth_z, spec=sp, strong=False, verify_contact=verify_contact,
+                            check_cap=rec.get("is_visible", True),
+                        )
+                if geom_ok and conflict_ok and reproved > 0:
+                    invalid_corridor.discard(c.island_id)
+                    confirmed_corridor[c.island_id] = dict(
+                        island_id=c.island_id,
+                        xyz=c.point.tolist(),
+                        diameter=c.tip_diam,
+                        penetration_mm=c.penetration_mm,
+                        area_mm2=round(float(reproved), 6),
+                        adaptive_bypass=rec["adaptive_bypass"],
+                    )
+                else:
+                    if not geom_ok:
+                        corridor_reproof_errors.append("corridor_geometry_changed")
+                    elif not conflict_ok:
+                        corridor_reproof_errors.append("corridor_support_conflict")
+                    else:
+                        corridor_reproof_errors.append("corridor_reproof_failed")
+                    c.route_status = "invalid_corridor_contact"
+                continue
             if c.apex is not None:
                 seed,local,original = apex_checks[c.island_id]
                 # The immutable route includes the bend, knee, taper and foot.
@@ -4479,6 +5771,12 @@ def generate_deterministic_supports(
                                    xyz=isl.point.tolist(),area_mm2=isl.area_mm2,
                                    reason="invalid_birth_footprint"))
             continue
+        if isl.island_id in invalid_corridor:
+            island_anchor_mode[isl.island_id] = "unanchored"
+            unanchored.append(dict(island_id=isl.island_id,source=isl.source,
+                                   xyz=isl.point.tolist(),area_mm2=isl.area_mm2,
+                                   reason="invalid_corridor_contact"))
+            continue
         if mode == "plate_direct":
             continue
         if mode == "plate":
@@ -4541,6 +5839,8 @@ def generate_deterministic_supports(
         **carrying_audit,
         "print_layer_mm": eff_print_layer,
         "slice_dz_mm": round(eff_dz, 4),
+        **({"first_slice_z_mm": float(stack["zs"][0]) if len(stack["zs"]) else None}
+           if v080 else {}),
         "slice_pixel_mm": round(eff_px, 4),
         "filtered_texture_bumps": filtered,
         "filtered_texture_count": sum(filtered.values()),
@@ -4610,6 +5910,11 @@ def generate_deterministic_supports(
         errors.append("invalid_birth_footprint")
     if invalid_apex:
         errors.append("invalid_apex_contact")
+    if invalid_corridor:
+        errors.append("invalid_corridor_contact")
+        for tag in dict.fromkeys(corridor_reproof_errors):
+            if tag not in errors:
+                errors.append(tag)
     if any((w["min_plate_anchor_dz"] is None and not w["bridge_verified"]) or
            (w["min_plate_anchor_dz"] is not None and w["min_plate_anchor_dz"] > .12)
            for w in ring_windows):
@@ -4637,11 +5942,11 @@ def generate_deterministic_supports(
                      and id(c) not in certified for c in visible)
     if violations:
         errors.append("visible_secondary_or_heavy")
-    min_gap = min((_root_gap(c.point, c.tip_diam, other) for c in visible
+    min_gap = min((root_gap(c.point, c.tip_diam, other) for c in visible
                    for other in routed_selected if c is not other), default=None)
     if any(c.bridge and not c.bridge_verified for c in routed_selected):
         errors.append("unverified_mini_bridge")
-    if epic74:
+    if epic74 or v076:
         # Evaluate the two endpoint policies separately, including hidden
         # bridge feet. Never apply the miniature exception to two plate pins.
         if any(not bridges.root_pair_clear(c,other,cfg) for j,c in enumerate(routed_selected)
@@ -4667,20 +5972,48 @@ def generate_deterministic_supports(
     rescues = [dict(island_id=c.island_id, rescue_depth_limit=c.rescue_depth_limit,
                     penetration_mm=c.penetration_mm) for c in refined if c.rescue_depth_limit is not None]
     extra = {}
+    mask_contacts = []
+    if v080:
+        if any(hasattr(pin,"adjacent_layer_area") for pin in routed_selected):
+            warnings.append("protected_adjacent_layer_contact")
+        extra.update(rod_relocations=rod_relocations, mask_contacts=mask_contacts,
+                     epic_scale=cfg.epic_scale, sparse=cfg.sparse, sacrificial_strength=cfg.sacrificial_strength)
+        small_reports = []
+        for seed,peak,pins in small_windows:
+            live = [c for c in pins if id(c) in certified and (c.spec or c.bridge_verified)]
+            row = dict(island=seed.island_id, trigger_area=peak, total=len(live),
+                       contacts=[dict(d=c.tip_diam,depth=c.penetration_mm,
+                                      dz=float(c.point[2]-seed.birth_z),area=effective_contact_area(c))
+                                 for c in live])
+            small_reports.append(row)
+            if len(live)<3 and "sparse_small_birth" not in warnings:
+                warnings.append("sparse_small_birth")
+        extra["small_birth_windows"] = small_reports
+        gaps_left = []
+        for track in lip_tracks:
+            distances = lip_distances(track)
+            gaps_left.append(dict(span_mm=track[-1][0]-track[0][0], samples=len(track),
+                uncovered=sum(d>cfg.birth_edge_span_mm/2 for d in distances),
+                worst_xyz=track[int(np.argmax(distances))][1].point.tolist()))
+        extra["birth_edges"] = dict(tracks=gaps_left, attempts=lip_trials, reinforced=len(lip_pins))
+        if any(row["uncovered"] for row in gaps_left):
+            warnings.append("birth_edge_gap")
     if cfg.enable_tiered_clearance:
         gaps, bends, caps = [], [], []
         epic_bridge_gaps = []
+        bridge_audit, short_tips = [], []
+        final_hosts = host_margins({key for key,_ in bridge_proofs.values()}) if bridge_proofs else {}
         violations_by_pin = []
         bound = math.inf
         for c in routed_selected:
-            explicit = epic74 and isinstance(c.bridge,BentBridge) and cfg.explicit_epic_bridges
+            explicit = isinstance(c.bridge,BentBridge) and (v076 or (epic74 and cfg.explicit_epic_bridges))
             if id(c) in certified:
                 original,area = certified[id(c)]
                 if original != (c.spec or c.bridge) or area <= 0:
                     errors.append("changed_contact_geometry")
             if c.spec:
                 sp = c.spec
-                if cfg.adaptive and c.surface != "VISIBLE":
+                if cfg.adaptive and c.surface != "VISIBLE" and not c.sacrificial:
                     allowed_d = cfg.heavy_tip_diam if heavy_site(c) else cfg.secondary_diam
                     if epic74 and id(c) in certified:
                         allowed_d = .30
@@ -4689,13 +6022,46 @@ def generate_deterministic_supports(
                         violations_by_pin.append(dict(role=c.role,xyz=list(map(float,sp.contact_xyz)),
                             diameter=2*sp.tip_radius,depth=sp.penetration_mm,surface=c.surface))
                 path = SupportPath.resolve(sp)
+                if v076 and path.length < cfg.tip_min_length_mm-1e-6:
+                    permitted = (cfg.experimental_short_rescue_tip and c.role == "island" and c.locked
+                                 and not c.load_critical and sp.tip_radius <= .080001
+                                 and c.rescue_depth_limit is not None and c.rescue_depth_limit <= .008001
+                                 and math.isclose(path.length,.55,abs_tol=1e-6))
+                    short_tips.append(dict(island_id=c.island_id, length_mm=path.length,
+                                           diameter_mm=2*sp.tip_radius, neck_diameter_mm=2*path.neck,
+                                           permitted=bool(permitted)))
+                    if not permitted:
+                        errors.append("tip_min_length")
                 bends.append(standoff_bend_angle_deg(sp.contact_xyz, sp.standoff_xyz, sp.knee_xyz))
                 cones = [(sp.contact_xyz, path.tip_end, sp.tip_radius, path.neck)]
                 normals = [np.asarray(c.apex.axis) if c.apex else c.normal]
             else:
                 cones = tuple(bridges.end_views(c.bridge)) if explicit else _bridge_cones(c.bridge)
                 normals = [c.normal, np.asarray(c.bridge_normal)]
-                if explicit:
+                if explicit and v076:
+                    b = c.bridge
+                    key = bridge_host_key(c)
+                    original_key, areas = bridge_proofs.get(id(c), (None, ()))
+                    host_ok = (key is not None and key == original_key and key in verified_keys
+                               and c.bridge_verified and id(c) in certified
+                               and host_approved(key,b,areas,final_hosts))
+                    cap, moment = final_hosts.get(key, (0., 0.))
+                    row = dict(island_id=c.island_id, host=key, host_load_ok=bool(host_ok),
+                               capacity_margin=cap if math.isfinite(cap) else None,
+                               moment_margin=moment if math.isfinite(moment) else None,
+                               seat_areas_mm2=areas, top_diameter_mm=2*b.radius,
+                               foot_diameter_mm=2*b.radius2, pieces=len(b.pieces))
+                    if not host_ok:
+                        errors.append("explicit_bridge_host_load")
+                    if not bridges.check_clearance(engine,b,normals,c.penetration_mm,cfg,audit=row):
+                        errors.append("epic_bridge_clearance" if epic74 else "explicit_bridge_clearance")
+                    measured = [row[k] for k in ("top_gap_mm","foot_gap_mm","body_gap_mm")]
+                    if epic74:
+                        epic_bridge_gaps.append(min(measured))
+                    else:
+                        gaps.extend(measured)
+                    bridge_audit.append(row)
+                elif explicit:
                     lo,hi = 0.,.25
                     for _ in range(15):
                         mid = .5*(lo+hi)
@@ -4707,7 +6073,21 @@ def generate_deterministic_supports(
                     if not bridges.clear_bridge(engine,c.bridge,normals,c.penetration_mm,
                                                 cfg.epic_bridge_gap_mm,cfg.epic_bridge_gap_mm):
                         errors.append("epic_bridge_clearance")
-            for (a, b, ra, rb), normal in zip(cones, normals):
+            for endpoint, ((a, b, ra, rb), normal) in enumerate(zip(cones, normals)):
+                if face_mask is not None:
+                    q = np.asarray(a)+c.penetration_mm*normal if c.bridge else c.point
+                    site_n = normal if c.bridge else c.normal
+                    role = "bridge" if c.bridge else c.role
+                    policy = resolve_policy(q,site_n,role)
+                    valid = allowed_contact(q, site_n, role, 2*ra, c.penetration_mm, (a,b,ra,rb),
+                                            opposite=bool(c.bridge and len(cones)==2 and explicit and len(c.bridge.pieces)==1))
+                    if not valid:
+                        violations_by_pin.append(dict(role=role, face_id=policy.face_id, endpoint=endpoint,
+                                                      reason="face_mask"))
+                    mask_contacts.append(dict(face_id=int(policy.face_id) if policy.face_id is not None else None,
+                        role=role, endpoint=endpoint, policy=policy.kind, diameter=2*ra,
+                        depth=c.penetration_mm, inset=policy.inset if math.isfinite(policy.inset) else None,
+                        valid=valid, adjacent_layer_area=getattr(c,"adjacent_layer_area",None)))
                 # Only refine the running minimum. Each cone still gets an
                 # independent red-line test, including both ends of a bridge.
                 if explicit:
@@ -4720,8 +6100,10 @@ def generate_deterministic_supports(
                     bound = max(.14, measured)
                 if epic74 or c.surface == "VISIBLE" or c.bridge:
                     caps.append(max_cap_penetration_mm(ra, c.penetration_mm, np.subtract(b,a), normal))
-                    if cfg.adaptive:
+                    if cfg.adaptive and not c.sacrificial:
                         diameter, depth, limit = adaptive.policy(c,cfg)
+                        if needs_proof(c) and id(c) in certified:
+                            depth = max(depth,.026)
                         if epic74:
                             diameter = .30 if id(c) in certified else .22
                             depth = min(.026,cfg.visible_depth_override if cfg.visible_depth_override is not None else .026)
@@ -4821,7 +6203,7 @@ def generate_deterministic_supports(
             errors.append("blade_birth_coverage")
         if any(row["max_gap_mm"] > cfg.blade_seam_max_gap_mm for row in seam_audit):
             errors.append("blade_seam_gap")
-        extra = dict(wrist_anchors=wrist_audit, blade_seam_tracks=seam_audit,
+        extra.update(wrist_anchors=wrist_audit, blade_seam_tracks=seam_audit,
                      min_tip_clearance_mm=min(gaps+epic_bridge_gaps, default=None),
                      tip_clearance_lt_010_count=sum(g < .10 for g in gaps),
                      tip_clearance_lt_014_count=sum(g < .14 for g in gaps),
@@ -4874,6 +6256,45 @@ def generate_deterministic_supports(
         extra.update(island_diagnostics=island_trials,branch_diagnostics=list(branch_details.values()))
     if v074:
         extra["repaired_birth_pairs"] = repaired_pairs
+    if v077:
+        contacts = []
+        for pin in routed_selected:
+            if hasattr(pin, "positive_bevel"):
+                row = dict(island_id=pin.island_id, xyz=pin.point.tolist(), diameter=pin.tip_diam,
+                           location="top_seat" if pin.bridge else "pin", **pin.positive_bevel)
+                contacts.append(row)
+                island_trials[pin.island_id].setdefault("positive_bevel_contacts", []).append(row)
+        extra["positive_bevel_contacts"] = contacts
+        if contacts:
+            warnings.append("positive_bevel_contact")
+    if v078:
+        extra["corridor_audit"] = dict(
+            corridor_budget.summary(),
+            confirmed_corridor_contacts=list(confirmed_corridor.values()),
+            invalid_corridor_contacts=sorted(invalid_corridor),
+            reproof_failure_count=len(invalid_corridor),
+        )
+        extra["v078_features"] = {
+            name: value for name, value in vars(cfg).items()
+            if name.startswith("enable_v078_") or name.startswith("corridor_")
+        }
+    if v079:
+        extra["v079_features"] = {
+            name: value for name, value in vars(cfg).items()
+            if name.startswith("enable_v079_") or name.startswith("epic_sparse") or name == "epic_bridges_islands_only"
+        }
+    if v076:
+        extra["repaired_single_pins"] = repaired_single_pins
+        extra["v076_features"] = {name:value for name,value in vars(cfg).items()
+                                  if name.startswith("enable_v076_") or name=="experimental_short_rescue_tip"}
+    if v076 and cfg.enable_tiered_clearance:
+        extra.update(explicit_bridges=bridge_audit,
+                     explicit_bridge_clearance_violation_count=sum(bool(r["violations"]) for r in bridge_audit),
+                     explicit_bridge_host_failure_count=sum(not r["host_load_ok"] for r in bridge_audit),
+                     experimental_short_rescue_tip=cfg.experimental_short_rescue_tip,
+                     short_rescue_tips=short_tips)
+        if short_tips:
+            warnings.append("short_rescue_tip")
     if epic74:
         extra.update(first_plane_links=first_plane_links, min_epic_bridge_clearance_mm=min(epic_bridge_gaps,default=None),
                      epic_bridge_gap_limit_mm=cfg.epic_bridge_gap_mm,

@@ -17,7 +17,11 @@ _BINARY_TRI_DTYPE = np.dtype([
 
 def read_stl_triangles(path: str | Path) -> np.ndarray:
     """Read binary or ASCII STL into an ``(F, 3, 3) float64`` triangle array."""
-    raw = Path(path).read_bytes()
+    return parse_stl_triangles(Path(path).read_bytes(), path)
+
+
+def parse_stl_triangles(raw: bytes, path="<bytes>") -> np.ndarray:
+    """Parse the same byte snapshot used for face-mask validation."""
     if len(raw) < 84:
         raise ValueError(f"STL file too small: {path}")
 

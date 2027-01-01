@@ -19,8 +19,20 @@ class SurfaceMap:
     local_patch_id: np.ndarray | None = None
     closed_faces: np.ndarray | None = None
 
+    user_sacrificial: np.ndarray | None = None
+    user_protected: np.ndarray | None = None
+    sacrificial_rim: tuple | None = None
+
+    def sacrificial_inset(self, face, point):
+        if self.user_sacrificial is None or not self.user_sacrificial[face]:
+            return 0.
+        return np.inf if self.sacrificial_rim is None else self._distance(self.sacrificial_rim, point)
+
     def inset(self, face, point):
-        edges = self.boundaries.get(face)
+        return self._distance(self.boundaries.get(face), point)
+
+    @staticmethod
+    def _distance(edges, point):
         if edges is None:
             return 0.
         if isinstance(edges, tuple):
@@ -132,7 +144,7 @@ def _precise_groups(e, stack, candidates, cells, result):
         solid = stack["solid_3d"]
         for scale in (1., 2., 3.125):
             q = pts + ns*(max(px, dz)*scale)
-            ijk = np.floor((q-[*stack["origin_xy"], e.z_min])/[px, px, dz]).astype(int)
+            ijk = np.floor((q-[*stack["origin_xy"], stack.get("origin_z", e.z_min)])/[px, px, dz]).astype(int)
             ok = ((ijk >= 0) & (ijk < solid.shape[::-1])).all(1)
             signature *= 2
             signature[ok] += solid[tuple(ijk[ok].T[::-1])]
@@ -201,7 +213,7 @@ def contact_visibility(e, pt, n):
 
 
 def classify_surfaces(triangles, raw_triangles=None, *, engine=None, stack=None, adjacency=False,
-                      precise=False, protected_regions=()):
+                      precise=False, protected_regions=(), face_mask=None):
     e = engine or TriangleSoupEngine(triangles)
     raw = e.tris if raw_triangles is None else np.asarray(raw_triangles, float)
     if raw.shape != e.tris.shape:
@@ -343,6 +355,20 @@ def classify_surfaces(triangles, raw_triangles=None, *, engine=None, stack=None,
         labels[reason != ""] = "PROTECTED"
         score[contained | (reason == "USER_ROI")] = 1.
         score[reason == "UNCERTAIN"] = 0.
+    if face_mask is not None:
+        if face_mask.face_count != n:
+            raise ValueError("mask does not match raw triangle count")
+        result.user_sacrificial = face_mask.user_sacrificial
+        result.user_protected = face_mask.user_protected
+        allowed = result.user_sacrificial & (labels != "PROTECTED")
+        rim = np.repeat(allowed, 3)
+        shared = allowed[a//3] & allowed[b//3]
+        rim[a[shared]] = rim[b[shared]] = False
+        ix = np.flatnonzero(rim)[:, None]
+        if len(ix):
+            lines = e.tris[ix//3, (ix+[0, 1])%3]
+            half = .5*np.linalg.norm(lines[:, 1]-lines[:, 0], axis=1).max()
+            result.sacrificial_rim = lines, cKDTree(lines.mean(1)), half
     return _boundaries(result, e, a, b)
 
 
@@ -396,13 +422,13 @@ def _hemisphere(e, reps, stack):
                 if not len(t):
                     continue
                 if getattr(e,"block_visibility",False):
-                    dist = _march_volume(points,dirs,(*stack["origin_xy"],e.z_min),
+                    dist = _march_volume(points,dirs,(*stack["origin_xy"],stack.get("origin_z", e.z_min)),
                                          (px,px,dz),stack["solid_3d"],t)
                     hits[sl] += dist <= 6
                     near[sl] += dist < 1.5
                     continue
                 xyz = points[:,None,:]+dirs[:,None,:]*t[None,:,None]
-                idx = np.floor((xyz-[*stack["origin_xy"],e.z_min])/[px,px,dz]).astype(int)
+                idx = np.floor((xyz-[*stack["origin_xy"],stack.get("origin_z", e.z_min)])/[px,px,dz]).astype(int)
                 solid = stack["solid_3d"]
                 valid = ((idx >= 0)&(idx < solid.shape[::-1])).all(2)
                 mask = np.zeros_like(valid)

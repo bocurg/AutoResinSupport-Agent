@@ -9,6 +9,7 @@ from ..formats.chitubox_writer import BraceSpec
 from .mesh_ops import max_cap_penetration_mm, frustum_intersections
 from ..formats.chitubox_writer import build_frustum_triangles
 from .birth_footprint import _adjacency, _connected, _edge_inside
+from .config import V076Config
 
 
 @dataclass(frozen=True)
@@ -57,12 +58,12 @@ def end_views(bridge):
             raise ValueError("No piece at bridge endpoint")
 
 
-def epic_diameter(c):
+def epic_diameter(c, *, reliable=False):
     """Upper bound only. A heavy seat also requires an actual printed patch."""
     t = c.eff_thick or 0.
     if (c.rod or c.micro or c.protection_reason or c.surface == "PROTECTED"
             or c.role in ("blade_birth", "blade_seam", "thin_edge") or t < .60):
-        return .15 if t < .30 else .16
+        return .15 if t < .30 and not reliable else .16
     if c.normal[2] > -.55:
         return .18
     if c.normal[2] > -.70:
@@ -229,6 +230,65 @@ def clear_bridge(engine, bridge, normals, depth, gap, arm_gap):
     return True
 
 
+def bridge_limits(cfg):
+    """Radial allowances at both ends and along the independent shaft."""
+    if isinstance(cfg, V076Config) and not cfg.epic:
+        return (max(.14, cfg.tip_safe_clearance_mm, cfg.tip_min_hard_clearance_mm),
+                max(.15, cfg.arm_safe_clearance_mm))
+    return cfg.epic_bridge_gap_mm, cfg.epic_bridge_gap_mm
+
+
+def _gap_sections(bridge):
+    # Fixed intervals make gap bisection monotone. Exclude only the incident
+    # root band, never a larger part of the solid as the trial gap increases.
+    single = len(bridge.pieces) == 1
+    separate_shaft = len(bridge.pieces) > 2
+    for name, (a, b, ra, rb) in zip(("top", "foot"), end_views(bridge)):
+        start = min(.35 / math.dist(a, b), .32 if single else .65)
+        stop = .5 if single else 1.
+        yield name, a+start*(b-a), a+stop*(b-a), ra+start*(rb-ra), ra+stop*(rb-ra)
+        if not separate_shaft:
+            # A continuous frustum or two joined cones still have a middle.
+            # Check the central third of the exposed span from both directions.
+            inner = stop-(stop-start)/3
+            yield "body", a+inner*(b-a), a+stop*(b-a), ra+inner*(rb-ra), ra+stop*(rb-ra)
+    for piece in bridge.pieces[2:]:
+        yield "body", piece.p1, piece.p2, piece.radius, piece.radius2
+
+
+def check_clearance(engine, bridge, normals, depth, cfg, *, audit=None):
+    """Use the same exact red lines at admission and export. Report lower bounds in mm."""
+    tip, arm = bridge_limits(cfg)
+    solid = clear_bridge(engine, bridge, normals, depth, tip, arm)
+    if not isinstance(cfg, V076Config) or (not solid and audit is None):
+        return solid
+    failures = []
+    if audit is not None:
+        audit.update(tip_limit_mm=tip, body_limit_mm=arm, separate_shaft=len(bridge.pieces)>2,
+                     solid_clear=bool(solid))
+    for name, a, b, ra, rb in _gap_sections(bridge):
+        limit = arm if name == "body" else tip
+        passed = engine.envelope_clear(a, b, ra+limit, rb+limit)
+        if not passed:
+            if audit is None:
+                return False
+            if name not in failures:
+                failures.append(name)
+        if audit is not None:
+            lo, hi = (limit, max(.25, limit)) if passed else (0., limit)
+            for _ in range(15):
+                mid = (lo+hi)/2
+                if engine.envelope_clear(a, b, ra+mid, rb+mid):
+                    lo = mid
+                else:
+                    hi = mid
+            key = name+"_gap_mm"
+            audit[key] = min(audit.get(key,lo),lo)
+    if audit is not None:
+        audit["violations"] = failures + ([] if solid else ["connected_solid"])
+    return solid and not failures
+
+
 def directions(n,essential=True):
     yield np.array([0., 0., -1.])
     tangent = np.cross(n, np.eye(3)[np.argmin(abs(n))])
@@ -245,12 +305,14 @@ def directions(n,essential=True):
 
 
 def root_pair_clear(first,second,cfg):
+    bridge_gap = (max(.28, cfg.visible_min_root_clearance_mm)
+                  if isinstance(cfg, V076Config) and not cfg.epic else cfg.epic_foot_clearance_mm)
     def ends(c):
         yield c.point,c.tip_diam/2,bool(c.bridge and c.role=="island")
         if c.bridge:
             yield c.bridge.p2,c.bridge.radius2,True
             yield np.asarray(c.bridge.p2)+np.asarray(c.bridge_normal)*c.penetration_mm,c.bridge.radius2,True
-    return all(math.dist(p,q)-r-s >= (cfg.epic_foot_clearance_mm if x or y
+    return all(math.dist(p,q)-r-s >= (bridge_gap if x or y
             else cfg.visible_min_root_clearance_mm)-1e-9
             for p,r,x in ends(first) for q,s,y in ends(second))
 
@@ -288,6 +350,7 @@ def host_supports(length,areas,cap,moment,target,bed_section=0.,demand=0.):
 
 def cap_fits(a,b,r,depth,n,cfg):
     limit = (min(18.,cfg.epic_micro_departure_deg) if r<=.08 and depth<=.012
+             and (not isinstance(cfg, V076Config) or cfg.epic)
              else cfg.visible_max_departure_deg)
     axis = np.subtract(b,a)
     return (axis@n >= math.cos(math.radians(limit))*math.dist(a,b)
@@ -298,6 +361,11 @@ def plan_bridges(engine, point, normal, diameter, cfg, layer, stats, *, essentia
     """Bound exact checks while retaining spatially distinct lower hosts."""
     from itertools import zip_longest
     rows = []
+    expanded = isinstance(cfg, V076Config) and cfg.enable_v076_search_expansion
+    ordinary = isinstance(cfg, V076Config) and not cfg.epic
+    if ordinary:
+        maximum = min(.18, cfg.visible_max_tip_diam)
+        diameter = min(maximum, diameter)
     max_angle = math.radians(cfg.standoff_max_bend_deg)
     straight = math.cos(math.radians(min(18.,cfg.epic_micro_departure_deg)))
     for d in directions(normal,essential):
@@ -318,6 +386,8 @@ def plan_bridges(engine, point, normal, diameter, cfg, layer, stats, *, essentia
         if essential:
             if hit[0]<=.9:
                 bends.extend((.10,.14,.24))
+            elif expanded and hit[0]<=2.5:
+                bends.extend((.14,.24,.42))
             else:
                 bends.extend((.24,.42))
         elif not bends:
@@ -328,15 +398,23 @@ def plan_bridges(engine, point, normal, diameter, cfg, layer, stats, *, essentia
         host = .16
         if thickness>=.72 and nb[2]>=.7 and engine.thin_edge_class(bot,nb)=="relief":
             host = next((x for x in (.30,.28,.26,.24) if thickness>=3*x),.16)
+        if ordinary:
+            host = min(host, maximum)
         if hit[0]>3.5 and host<.24:
             continue
         options = []
+        small_foot = min(.16, host)
         grades = dict.fromkeys(((diameter,host),(min(.16,diameter),host),
-                                (diameter,.16),(min(.16,diameter),.16)))
+                                (diameter,small_foot),(min(.16,diameter),small_foot)))
         # Only oblique straight exits need the very shallow last depth.
         depths = (.026,.016,.008,.004) if 0. in bends and alignment<.99 else (.026,.016,.008)
+        override = cfg.visible_depth_override
+        if ordinary:
+            override = min(cfg.visible_edge_depth, override if override is not None else math.inf)
+        if expanded and override is not None and .004 <= override <= .026 and override not in depths:
+            depths = sorted((*depths, override), reverse=True)
         for depth in depths:
-            if cfg.visible_depth_override is not None and depth>cfg.visible_depth_override:
+            if override is not None and depth>override:
                 continue
             a,b = point-depth*normal, bot-depth*nb
             for bend in bends:
@@ -367,6 +445,16 @@ def plan_bridges(engine, point, normal, diameter, cfg, layer, stats, *, essentia
             rows.append(options)
     # Top-k across different rays first, then alternate depths and diameters.
     rows.sort(key=lambda row:row[0].score)
+    if expanded:
+        distinct, repeats, feet = [], [], []
+        for row in rows:
+            foot = row[0].bridge.p2
+            if any(math.dist(foot, q) < .25 for q in feet):
+                repeats.append(row)
+            else:
+                feet.append(foot)
+                distinct.append(row)
+        rows = distinct + repeats
     limit = cfg.epic_bridge_candidates if essential else cfg.epic_aux_candidates
     selected = []
     for group in zip_longest(*rows):

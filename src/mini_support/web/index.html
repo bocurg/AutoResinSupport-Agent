@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D 选面 · mini-support</title>
+<link rel="stylesheet" href="/face-painter/painter.css">
+<script type="module" src="/face-painter/painter.js"></script>
+</head>
+<body>
+<svg hidden aria-hidden="true"><defs>
+<symbol id="cube" viewBox="0 0 24 24"><path d="M12 2 22 7 12 12 2 7Z M2 7v10l10 5 10-5V7M12 12v10"/></symbol>
+<symbol id="folder" viewBox="0 0 24 24"><path d="M3 18V5h7l2 3h9v3H6l-3 8h16l3-8h-3"/></symbol>
+<symbol id="undoIcon" viewBox="0 0 24 24"><path d="M9 5 3 11l6 6M3 11h11q7 0 7 8"/></symbol>
+<symbol id="clearIcon" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/></symbol>
+<symbol id="brushIcon" viewBox="0 0 24 24"><path d="M7 14 17 3q4-2 4 2L10 17M10 17q-1 5-8 4c4-2 0-7 5-7Z"/></symbol>
+<symbol id="patchIcon" viewBox="0 0 24 24"><path d="m4 8 8-5 8 5v9l-8 4-8-4zM4 8l8 4 8-4m-8 4v9"/><path fill="currentColor" d="m4 8 8-5 8 5-8 4Z"/></symbol>
+<symbol id="orbitIcon" viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="11" ry="5" transform="rotate(-30 12 12)"/><circle cx="12" cy="12" r="7"/></symbol>
+<symbol id="fitIcon" viewBox="0 0 24 24"><path d="M8 3H3v5m13-5h5v5m0 8v5h-5M3 16v5h5"/><circle cx="12" cy="12" r="4"/></symbol>
+<symbol id="eraseIcon" viewBox="0 0 24 24"><path d="M8 20 2 14 14 2l8 8-10 10H8Zm-1-11 9 8M11 20h10"/></symbol>
+<symbol id="saveIcon" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></symbol>
+<symbol id="run" viewBox="0 0 24 24"><path d="m6 4 13 8-13 8Z" fill="currentColor"/></symbol>
+</defs></svg>
+<header>
+  <div class="brand"><svg viewBox="0 0 32 32"><path fill="currentColor" stroke="none" d="m16 1 15 8-15 8L1 9zM1 15l4-2 11 6 11-6 4 2-15 8zM1 21l4-2 11 6 11-6 4 2-15 8z"/></svg>mini-support</div>
+  <span class="divider"></span><h1 data-i18n="h1">3D 选面</h1><span class="version">v0.8.0</span>
+  <div class="push"></div><span class="local" data-i18n="local">本地运行</span><button type="button" id="langBtn" class="lang-btn">EN</button><a href="/" target="_blank" rel="noopener" data-i18n="openStudio">打开工作台 ↗</a>
+</header>
+<main>
+  <section class="workspace">
+    <form id="open">
+      <input id="path" aria-label="STL 本地路径" spellcheck="false" placeholder="粘贴本机 .stl 文件或模型文件夹路径">
+      <button id="loadBtn" data-i18n="loadPath">加载路径</button><button type="button" id="browse"><svg><use href="#folder"/></svg><span data-i18n="openStl">打开 STL</span></button><button type="button" id="browseFolder"><svg><use href="#folder"/></svg><span data-i18n="openFolder">打开文件夹</span></button>
+      <input id="file" type="file" accept=".stl" hidden>
+    </form>
+    <div id="folderBar" class="folder-bar" hidden>
+      <button type="button" id="prevModel" title="上一个模型">◀</button>
+      <select id="folderSelect" aria-label="文件夹模型列表"></select>
+      <button type="button" id="nextModel" title="下一个模型">▶</button>
+      <span id="folderCount" class="folder-count"></span>
+    </div>
+    <div id="stage">
+      <canvas id="viewport" aria-label="WebGL2 模型选面视图"></canvas>
+      <section id="empty">
+        <svg class="drawing" viewBox="0 0 320 213" aria-hidden="true">
+          <g stroke="#56727d" stroke-width=".9" fill="none" opacity=".42">
+            <path d="m12 137 148 73 148-73-148-73Z M12 118l148 73 148-73M42 152l148-74M72 167l148-74M102 182l148-74M131 196l148-74M278 152 130 78M248 167 100 93M218 182 70 108M189 196 41 122"/>
+            <path stroke-dasharray="3 4" d="M160 0v208M80 58v100m160-100v100"/>
+          </g>
+          <g stroke-width="1.3" stroke-linejoin="round">
+            <path stroke="#98acbd" fill="#283845" d="m80 62 80-40 80 40-80 40Z"/>
+            <path stroke="#62dcd4" fill="#194e54" d="m160 102 80-40v76l-80 40Z"/>
+            <path stroke="#fa9465" fill="#793f30" d="m80 62 80 40v76l-80-40Z"/>
+            <g stroke-width=".85" fill="none">
+              <path stroke="#8197a8" d="m120 42 80 40m0-40-80 40m-40-20h160M160 22v80"/>
+              <path stroke="#eb8759" d="m80 62 80 116m-80-40 80-36m-40-20v76m-40-58 80 40m-40-58 40 58m-80-40 40 58"/>
+              <path stroke="#55bbae" d="m240 62-80 116m80-40-80-36m40-20v76m40-58-80 40m40-58-40 58m80-40-40 58"/>
+            </g>
+            <path fill="#fb9064" stroke="#ffc697" d="m80 100 40-18v38Z"/>
+            <path fill="#50d5c4" stroke="#98fff3" d="m200 120 40-20v38Z"/>
+          </g>
+        </svg>
+        <h2 data-i18n="emptyTitle">拖入 STL 开始选面</h2>
+        <p data-i18n="emptySub">也可以粘贴本地 STL 或文件夹路径，逐个选面并批量打支撑</p>
+        <div class="row" style="gap:10px;pointer-events:auto;">
+          <button class="primary" id="choose"><svg><use href="#folder"/></svg><span data-i18n="chooseStl">选择 STL 文件</span></button>
+          <button class="outline" id="chooseFolder" style="height:41px;padding:0 16px;"><svg><use href="#folder"/></svg><span data-i18n="openFolder">打开文件夹</span></button>
+        </div>
+        <small data-i18n="emptyHint">二进制 / ASCII · 最大 150 MB · 选面文件自动保存到模型旁 (.face_mask.json)</small>
+      </section>
+      <div class="float history">
+        <button id="undo" title="撤销 (Ctrl+Z)" disabled><svg><use href="#undoIcon"/></svg></button>
+        <button id="redo" title="重做 (Ctrl+Y)" disabled><svg class="mirror"><use href="#undoIcon"/></svg></button>
+        <span class="divider"></span>
+        <button id="clear" title="清空选面" disabled><svg><use href="#clearIcon"/></svg>清空</button>
+      </div>
+      <div class="float views">
+        <button id="fit" title="视图复位 (F)"><svg><use href="#fitIcon"/></svg></button>
+        <button id="wire" aria-pressed="false" title="显示三角网格"><svg><use href="#cube"/></svg></button>
+        <select id="snap" aria-label="观察方向"><option value="iso">轴测</option><option value="free" disabled>自由</option><option value="top">顶面</option><option value="bottom">底面</option><option value="front">正面</option><option value="back">背面</option><option value="left">左侧</option><option value="right">右侧</option></select>
+      </div>
+      <canvas id="axes" width="176" height="176"></canvas>
+      <div id="footprint" hidden></div>
+      <div id="busy" hidden><span></span><b></b></div>
+      <div id="drop" hidden>松开以加载模型</div>
+      <div class="help" id="helpBar"><kbd>左键</kbd> 选面 <kbd>右键</kbd> 旋转 <kbd>Shift + 左键</kbd> 平移 <kbd>滚轮</kbd> 缩放</div>
+    </div>
+    <footer><span id="model" data-i18n="noModel">尚未加载模型</span><span id="meshStats">WebGL2</span></footer>
+  </section>
+  <aside>
+    <section>
+      <h3 data-i18n="secTool">选面工具</h3>
+      <div id="modes" class="group">
+        <button data-mode="patch" aria-pressed="true"><svg><use href="#patchIcon"/></svg><span data-i18n="mPatch">智能选面</span></button>
+        <button data-mode="brush"><svg><use href="#brushIcon"/></svg><span data-i18n="mBrush">画笔</span></button>
+        <button data-mode="orbit"><svg><use href="#orbitIcon"/></svg><span data-i18n="mOrbit">旋转</span></button>
+      </div>
+      <div id="flood"><label for="angle"><span data-i18n="lblAngle">折痕夹角</span> <output id="angleText">25°</output></label><input type="range" id="angle" min="5" max="65" value="25"></div>
+      <div id="paint" hidden><label for="radius"><span data-i18n="lblRadius">笔刷半径</span> <output id="radiusText">0.50 mm</output></label><input type="range" id="radius" min=".05" max="5" step=".05" value=".5"><label class="check"><input id="visible" type="checkbox" checked><span data-i18n="lblVisible">仅涂可见正向面</span></label></div>
+      <p id="rotateTip" hidden data-i18n="rotateTip">左键拖动旋转模型，观察视角不会改变打印朝向。</p>
+    </section>
+    <section>
+      <h3><span data-i18n="secRegion">标记区域</span> <small data-i18n="secRegionSub">面数 / 面积占比</small></h3>
+      <div id="roles">
+        <button data-role="1" aria-pressed="true"><i></i><strong data-i18n="rSac">牺牲面</strong><span data-i18n="rSacSub">允许重撑</span><b id="red">0 · 0%</b></button>
+        <button data-role="2"><i></i><strong data-i18n="rProt">保护面</strong><span data-i18n="rProtSub">限制粗尖</span><b id="blue">0 · 0%</b></button>
+        <button data-role="0"><svg><use href="#eraseIcon"/></svg><span data-i18n="rErase">橡皮擦</span></button>
+      </div>
+      <label><span data-i18n="lblStrength">牺牲面强度</span><select id="strength"><option value="medium">标准 · medium</option><option value="strong">强力 · strong</option></select></label>
+      <div class="row"><button id="save" class="outline" disabled><svg><use href="#saveIcon"/></svg><span data-i18n="btnSaveBeside">存到模型旁</span></button><button id="saveNext" disabled><span data-i18n="btnSaveNext">保存并下一个 ▶</span></button></div>
+      <div class="row"><button id="loadMask" disabled><svg><use href="#folder"/></svg><span data-i18n="btnLoadMask">导入选面</span></button><button id="apply" disabled><span data-i18n="btnApply">同步工作台</span></button></div>
+      <input id="maskFile" type="file" accept=".json" hidden>
+    </section>
+    <section>
+      <h3><span data-i18n="secPrint">打印设置</span> <small data-i18n="secPrintSub">独立于观察视角</small></h3>
+      <label><span data-i18n="lblPose">模型朝向</span><select id="pose"><option value="auto" data-i18n="optAuto">自动选姿</option><option value="manual" data-i18n="optManual">手动角度</option></select></label>
+      <div class="row" id="angles" hidden><label>Rx (°)<input type="number" step="any" value="0" id="rx"></label><label>Ry (°)<input type="number" step="any" value="0" id="ry"></label></div>
+      <div class="row"><label><span data-i18n="lblTier">支撑档位</span><select id="tier"><option>Thin</option><option>Standard</option></select></label><label><span data-i18n="lblLift">抬升 (mm)</span><input type="number" id="lift" min="0" step="0.1" value="5"></label></div>
+      <details><summary data-i18n="moreOpts">更多生成与批量选项</summary>
+        <label><span data-i18n="lblEpic">Epic 尺度</span><select id="epic"><option value="auto" data-i18n="optEpicAuto">自动识别</option><option value="on" data-i18n="optOn">开启</option><option value="off" data-i18n="optOff">关闭</option></select></label>
+        <label class="check"><input type="checkbox" id="sparse"><span data-i18n="lblSparse">稀疏支撑</span></label>
+        <label class="check"><input type="checkbox" id="export" checked><span data-i18n="lblExport">同时导出带支撑 STL</span></label>
+        <label class="check"><input type="checkbox" id="onlyMasked"><span data-i18n="lblOnlyMasked">批量时仅处理已选面模型</span></label>
+        <label class="check"><input type="checkbox" id="allowDiag"><span data-i18n="lblAllowDiag">批量允许诊断导出(含未锚定)</span></label>
+      </details>
+    </section>
+    <section id="actions">
+      <div id="notice" role="status" aria-live="polite" data-i18n="noticeInit">请先加载 STL 模型或文件夹</div>
+      <button id="generate" class="primary" disabled><svg><use href="#run"/></svg><span data-i18n="btnGen">仅给当前模型生成支撑</span></button>
+      <button id="batchRun" class="outline" disabled><svg><use href="#run"/></svg><span data-i18n="btnBatch">批量处理当前文件夹</span></button>
+      <div id="result" hidden></div>
+    </section>
+  </aside>
+</main>
+</body>
+</html>

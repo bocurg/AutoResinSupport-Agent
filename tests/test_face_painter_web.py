@@ -1,4 +1,4 @@
-"""Exercise the real loopback HTTP server, file formats and v080 generation."""
+"""Exercise the real loopback HTTP server, file formats and versioned generation."""
 import hashlib
 import http.client
 import json
@@ -115,7 +115,7 @@ def test_mask_roundtrip_workbench_and_direct(studio, model):
     call("/api/face-mask/apply", dict(**source, face_mask=invalid), expect=400)
     res = call("/api/direct", dict(**painted, action="thin", rx_deg=0, ry_deg=0, epic_scale=False,
                                   export_stl=True))["result"]
-    assert res["generator_version"] == "0.8.0"
+    assert res["generator_version"] == "0.8.1"
     assert res["rotation_deg"]["rx"] == 0 and not res["epic_scale"]
     assert res["exported"] and res["sacrificial_strength"] == "strong"
     for key in ("report_json", "output_chitubox", "output_stl"):
@@ -136,7 +136,7 @@ def test_agent_preserves_annotations_across_adjustments(model, tmp_path):
     target = tmp_path / "test.face_mask.json"
     save_face_mask(target, mask)
     initial = session.generate_supports(stl_path=path, face_mask_path=target, rx_deg=0, epic_scale=True)
-    assert initial["epic_scale"] and initial["generator_version"] == "0.8.0"
+    assert initial["epic_scale"] and initial["generator_version"] == "0.8.1"
     save_face_mask(target, FaceMask(mask.stl_sha256, mask.user_protected, mask.user_sacrificial))
     updated = session.adjust_last_supports(rx_deg=180, sparse=True)
     assert updated["mask_stl_sha256"] == mask.stl_sha256
@@ -235,7 +235,8 @@ def test_sidecar_save_folder_list_and_batch(studio, tmp_path):
     assert poll2["exported_count"] == 2
 
 
-def test_cli_batch_autodiscovers_sidecar_mask(tmp_path):
+@pytest.mark.parametrize("version", ["v080", "v081"])
+def test_cli_batch_autodiscovers_sidecar_mask(tmp_path, version):
     import subprocess
     from mini_support.generator.face_mask import sidecar_mask_path
 
@@ -255,12 +256,12 @@ def test_cli_batch_autodiscovers_sidecar_mask(tmp_path):
     proc = subprocess.run(
         [sys.executable, str(wt / "scripts" / "auto_support_stl.py"),
          "--in", str(folder), "--out-dir", str(out_dir),
-         "--v080-mode", "A", "--rx", "0", "--ry", "0", "--no-epic-scale", "--no-export-stl"],
+         f"--{version}-mode", "A", "--rx", "0", "--ry", "0", "--no-epic-scale", "--no-export-stl"],
         capture_output=True, text=True, check=True,
     )
     assert "mask=alpha.face_mask.json" in proc.stdout
-    rep_a = json.loads((out_dir / "alpha_thin_selective_dogleg_truss_v080A.report.json").read_text(encoding="utf-8"))
-    rep_b = json.loads((out_dir / "beta_thin_selective_dogleg_truss_v080A.report.json").read_text(encoding="utf-8"))
+    rep_a = json.loads((out_dir / f"alpha_thin_selective_dogleg_truss_{version}A.report.json").read_text(encoding="utf-8"))
+    rep_b = json.loads((out_dir / f"beta_thin_selective_dogleg_truss_{version}A.report.json").read_text(encoding="utf-8"))
     assert rep_a["mask_stl_sha256"] == mask_a.stl_sha256
     assert rep_a["sacrificial_strength"] == "strong"
     assert rep_b["mask_stl_sha256"] is None

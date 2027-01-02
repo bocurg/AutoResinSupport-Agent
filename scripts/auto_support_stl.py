@@ -31,7 +31,7 @@ from mini_support.generator.pipeline import generate_deterministic_supports
 from mini_support.generator.config import (build_v061_config, build_v070_config,
                                            build_v071_config, build_v072_config, build_v073_config, build_v074_config,
                                            build_v075_config, build_v076_config, build_v077_config, build_v078_config,
-                                           build_v079_config, build_v080_config)
+                                           build_v079_config, build_v080_config, build_v081_config)
 
 
 def upright_ranking(ranking):
@@ -119,6 +119,7 @@ def process_one_stl(
     sparse: bool = False,
     face_mask: str | Path | None = None,
     sacrificial_strength: str | None = None,
+    v081_mode: str | None = None,
 ) -> dict:
     t0 = time.time()
     if v075_mode and v074_mode:
@@ -132,14 +133,17 @@ def process_one_stl(
     if v079_mode and (v078_mode or v077_mode or v076_mode or v075_mode or v074_mode):
         raise ValueError("v079 cannot be combined with other generator modes")
     modern = v079_mode or v078_mode or v077_mode or v076_mode or v075_mode or v074_mode
-    if v080_mode and (modern or epic_sparse is not None):
-        raise ValueError("v080 cannot be combined with earlier modes or --epic-sparse")
-    if not v080_mode and (face_mask is not None or sacrificial_strength or epic_scale is not None or sparse):
-        raise ValueError("face mask, strength, epic scale and sparse require --v080-mode A")
-    if v080_mode:
+    if v081_mode and v080_mode:
+        raise ValueError("v081 and v080 are mutually exclusive")
+    current_mode = v081_mode or v080_mode
+    if current_mode and (modern or epic_sparse is not None):
+        raise ValueError("v080/v081 cannot be combined with earlier modes or --epic-sparse")
+    if not current_mode and (face_mask is not None or sacrificial_strength or epic_scale is not None or sparse):
+        raise ValueError("face mask, strength, epic scale and sparse require --v080-mode A or --v081-mode A")
+    if current_mode:
         allow_invert = False
-        modern = v080_mode
-    mode_field = ("v080_mode" if v080_mode else "v079_mode" if v079_mode else "v078_mode" if v078_mode else "v077_mode" if v077_mode else
+        modern = current_mode
+    mode_field = ("v081_mode" if v081_mode else "v080_mode" if v080_mode else "v079_mode" if v079_mode else "v078_mode" if v078_mode else "v077_mode" if v077_mode else
                   "v076_mode" if v076_mode else "v075_mode" if v075_mode else "v074_mode")
     if allow_invert and not modern:
         raise ValueError("--allow-invert requires --v079-mode A, --v078-mode A, --v077-mode A, --v076-mode A, --v075-mode A or --v074-mode A")
@@ -167,7 +171,7 @@ def process_one_stl(
     base = detect_epic(raw_tris) if (v073_mode or modern) and epic_mode != "off" else None
     epic = base is not None or epic_mode == "on"
     auto_plated = False
-    if ((v079_mode or v080_mode) and auto_on_plate and not on_plate and rx_deg is None and ry_deg is None
+    if ((v079_mode or current_mode) and auto_on_plate and not on_plate and rx_deg is None and ry_deg is None
             and base is not None and base.beyond <= 1e-5):
         # Flush bevelled Epic pedestals sit directly on the build plate without lift supports.
         on_plate = True
@@ -176,12 +180,13 @@ def process_one_stl(
     cfg = build_v073_config(tier, v073_mode, on_plate=on_plate, epic=epic) if v073_mode else None
 
     if modern:
-        if v080_mode:
+        if current_mode:
             span = float(np.ptp(raw_tris.reshape(-1, 3), axis=0).max())
             if epic_scale is None:
                 epic_scale = epic or (epic_mode != "off" and 6. <= span <= 18.)
             epic = epic_scale
-            cfg = build_v080_config(tier, v080_mode, on_plate=on_plate, epic_scale=epic_scale,
+            builder = build_v081_config if v081_mode else build_v080_config
+            cfg = builder(tier, current_mode, on_plate=on_plate, epic_scale=epic_scale,
                                     sparse=sparse, sacrificial_strength=sacrificial_strength or
                                     (mask.sacrificial_strength if mask else "medium"))
         elif v079_mode:
@@ -194,7 +199,7 @@ def process_one_stl(
             cfg = builder(tier, modern, on_plate=on_plate, epic=epic)
         ranking = recommend_orientations(raw_tris, top_k=5, front_axis=front_axis,
                                          allow_invert=allow_invert)
-        if v080_mode:
+        if current_mode:
             ranking = upright_ranking(ranking)
         manual = rx_deg is not None or ry_deg is not None
         if manual:
@@ -332,7 +337,7 @@ def process_one_stl(
             **({"epic_sparse": cfg.epic_sparse, "auto_on_plate": auto_plated} if v079_mode else {}),
             **({"epic_scale":cfg.epic_scale, "sparse":cfg.sparse, "auto_on_plate":auto_plated,
                 "sacrificial_strength":cfg.sacrificial_strength,
-                "mask_stl_sha256":mask.stl_sha256 if mask else None} if v080_mode else {}),
+                "mask_stl_sha256":mask.stl_sha256 if mask else None} if current_mode else {}),
             "inverted_recommendations":ranking["inverted_recommendations"],
             "top_recommendations":ranking["top_recommendations"]} if modern else {}),
         "tip_mode": tip_mode,
@@ -353,6 +358,7 @@ def main() -> None:
     ap.add_argument("--out-dir", required=True, help="Output folder for generated .chitubox files")
     ap.add_argument("--visible-depth", type=float, default=None)
     modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--v081-mode", choices=("A",), help="Shallow rods and rapid birth coverage")
     modes.add_argument("--v080-mode", choices=("A",), help="Reliability-first contact and birth proof")
     ap.add_argument("--face-mask", type=Path, help="Raw STL face mask JSON v1")
     ap.add_argument("--no-sidecar-masks", action="store_true",
@@ -360,7 +366,7 @@ def main() -> None:
     ap.add_argument("--sacrificial-strength", choices=("medium", "strong"))
     ap.add_argument("--epic-scale", action=argparse.BooleanOptionalAction, default=None,
                     help="Fine analysis for Epic miniatures (auto for pedestals or 6-18 mm)")
-    ap.add_argument("--sparse", action="store_true", help="Reduce optional v080 contacts")
+    ap.add_argument("--sparse", action="store_true", help="Reduce optional v080/v081 contacts")
     modes.add_argument("--v079-mode", choices=("A",), help="Epic sparse/lightweight rules + auto-on-plate for flush pedestals")
     modes.add_argument("--v078-mode", choices=("A",), help="Reverse column-corridor joint search for unresolved islands")
     modes.add_argument("--v077-mode", choices=("A",), help="Birth-plane search and positive bevel proof")
@@ -389,7 +395,8 @@ def main() -> None:
     ap.add_argument("--allow-unanchored-islands", action="store_true", help="Diagnostic export even on engineering or island failure. Do not print.")
     ap.add_argument("--overwrite", action="store_true", help="Remove existing output .chitubox/.stl before writing")
     args = ap.parse_args()
-    modern = args.v080_mode or args.v074_mode or args.v075_mode or args.v076_mode or args.v077_mode or args.v078_mode or args.v079_mode
+    current_mode = args.v081_mode or args.v080_mode
+    modern = current_mode or args.v074_mode or args.v075_mode or args.v076_mode or args.v077_mode or args.v078_mode or args.v079_mode
     if args.allow_invert and not modern:
         ap.error("--allow-invert requires --v079-mode A, --v078-mode A, --v077-mode A, --v076-mode A, --v075-mode A or --v074-mode A")
     if not modern and (args.on_plate or args.epic_mode):
@@ -413,7 +420,9 @@ def main() -> None:
 
     tag = "" if args.visible_depth is None else f"_v{args.visible_depth:.3f}"
     mode_tag = "" if args.v061_mode == "default" else f"_v061{args.v061_mode}"
-    if args.v080_mode:
+    if args.v081_mode:
+        mode_tag = f"_v081{args.v081_mode}" + ("_plate" if args.z_lift == 0 else "")
+    elif args.v080_mode:
         mode_tag = f"_v080{args.v080_mode}" + ("_plate" if args.z_lift == 0 else "")
     if args.v079_mode:
         mode_tag = f"_v079{args.v079_mode}" + ("_plate" if args.z_lift == 0 else "")
@@ -440,17 +449,17 @@ def main() -> None:
         out_file = out_dir / f"{fp.stem}_{args.tier.lower()}_{args.tip_mode}{tag}_truss{mode_tag}.chitubox"
         rx, ry = args.rx, args.ry
         if rx is None and ry is None and fp.name in pre_ori and pre_ori[fp.name].get("top_recommendations"):
-            b = (upright_ranking(pre_ori[fp.name])["selected"] if args.v080_mode
+            b = (upright_ranking(pre_ori[fp.name])["selected"] if current_mode
                  else pre_ori[fp.name]["top_recommendations"][0])
             pose = OrientationCandidate(float(b["rx_deg"]),float(b["ry_deg"]))
-            if not modern or (args.allow_invert and not args.v080_mode) or pose.rotation_matrix()[2,2] >= 0:
+            if not modern or (args.allow_invert and not current_mode) or pose.rotation_matrix()[2,2] >= 0:
                 rx, ry = pose.rx_deg, pose.ry_deg
         elif rx is not None and ry is None:
             ry = 0.0
         elif ry is not None and rx is None:
             rx = 0.0
         eff_mask = args.face_mask
-        if eff_mask is None and args.v080_mode and not args.no_sidecar_masks:
+        if eff_mask is None and current_mode and not args.no_sidecar_masks:
             cand_mask = sidecar_mask_path(fp)
             if cand_mask.is_file():
                 eff_mask = cand_mask
@@ -464,7 +473,7 @@ def main() -> None:
             v072_mode=args.v072_mode,
             v074_mode=args.v074_mode, v075_mode=args.v075_mode, v076_mode=args.v076_mode,
             v077_mode=args.v077_mode, v078_mode=args.v078_mode, v079_mode=args.v079_mode,
-            v080_mode=args.v080_mode, face_mask=eff_mask, epic_scale=args.epic_scale,
+            v080_mode=args.v080_mode, v081_mode=args.v081_mode, face_mask=eff_mask, epic_scale=args.epic_scale,
             sparse=args.sparse, sacrificial_strength=args.sacrificial_strength,
             epic_sparse=args.epic_sparse, auto_on_plate=not args.no_auto_on_plate,
             allow_invert=args.allow_invert,

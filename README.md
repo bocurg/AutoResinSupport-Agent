@@ -8,19 +8,31 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-orange.svg)](./LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](./pyproject.toml)
-[![Version](https://img.shields.io/badge/Engine-v0.8.0-green.svg)](./pyproject.toml)
+[![Version](https://img.shields.io/badge/Engine-v0.8.1-green.svg)](./pyproject.toml)
 
 </div>
 
 ---
 
-## What's New in v0.8.0
+## What's New in v0.8.1
+
+- **Anisotropic Slender-Triangle Sampling (`v081.py`)**: Detects long, narrow mesh facets across all three edges (`L ≥ 0.80 mm`, aspect `L/H ≥ 3`) regardless of small triangle area (`≤ 0.5 mm²`) and generates cached 1D axial samples (`~0.275 mm` pitch) without quadratic grid blow-up — closing blind spots on thin cylindrical shafts, spears, gun barrels, and long beveled edges.
+- **Angle-Aware Shallow Rod Coverage (`birth=True` & `birth=False`)**:
+  - Tracks both island-born shafts (tolerating tiny dead-end collar/pommel cap splits without aborting) and outward-growing `birth=False` narrow stems via `lineages()` + cross-section walks.
+  - Enforces elevation-aware unsupported span targets (`≤ 25°: ≤ 1.10 mm`, `25°–40°: ≤ 1.35 mm`, `40°–50°: ≤ 1.80 mm`, `> 50°` unchanged) using normal-plane downward ray fans (`down - (down·u)u`, `±15°/±30°/±45°`) so shallow shafts land directly on their underside.
+  - Optionally allows user-painted sacrificial **free rod tails** (`rod_tail`) to upgrade up to `0.20–0.22 mm` under full geometric checks while keeping shaft bodies at `0.16 mm`.
+- **Rapid-Expansion Birth Planning & Epic Shallow Sacrificial Tiers**:
+  - Introduces independent `rapid_birth` detection (leaving `primary_birth` untouched) with early multi-layer windows (`RAPID_BIRTH_LAYERS = (1, 2, 3, 4, 5, 6, 8, 12, 16)`) to seat 2–3 anchors within `+0.06–0.15 mm` before explosive cross-section jumps (such as raised miniature feet).
+  - Adds Epic-scale shallow-thickness sacrificial tiers (`0.20 mm / 0.016 mm` at `thick ≥ 0.16 mm`, `0.22 mm / 0.019 mm` at `thick ≥ 0.20 mm`) gated by `nz ≤ -0.75`, inset, protection margin, cone clearance, and opposite-wall probing.
+- **Versioned Rollout & New Diagnostics**: Freezes `v0.8.0 A` configuration and adds `V081Config` (`--v081-mode A`, 4 independent feature flags) with `shallow_rod_coverage` and `rapid_birth_audit` engineering diagnostics.
+
+## Highlights from v0.8.0
 
 - **Offline 3D Face Painter (Sacrificial & Protected Zones)** (`start_face_painter.bat` / `scripts/face_painter.py` / `/face-painter`):
   - Zero-CDN native WebGL2 3D viewport with Web Worker BVH picking and exact raw-STL face-order preservation.
   - **Dual Selection Modes**: **Smart Patch Flood-Fill** (click once to select a whole coplanar/smooth patch by adjustable `5°–65°` crease angle) + **Spherical Brush Paint** (adjustable radius with visible-face occlusion so paint never bleeds through thin walls), plus Eraser and `Ctrl+Z` / `Ctrl+Y` Undo/Redo.
   - **Sacrificial vs Protected Faces**: Mark **Sacrificial** surfaces (red/orange) to place denser, heavier anchors (`0.22–0.38 mm` in `medium`, up to `0.42 mm / 0.075 mm` depth in `strong`), and **Protected** fine surfaces (cyan/blue) to cap tips at `≤ 0.18 mm` and block heavy upgrades without leaving floating islands unanchored.
-  - **Sidecar `.face_mask.json` + Folder Queue + Batch Support**: Saves `<model>.face_mask.json` directly beside each STL (`Save Beside STL` / `Save & Next ▶`), auto-loads existing sidecars when revisiting a model, supports native Windows file/folder pickers, and runs **one-click folder batch processing** in both the Web UI and CLI (`--v080-mode A` auto-discovers sidecars automatically).
+  - **Sidecar `.face_mask.json` + Folder Queue + Batch Support**: Saves `<model>.face_mask.json` directly beside each STL (`Save Beside STL` / `Save & Next ▶`), auto-loads existing sidecars when revisiting a model, supports native Windows file/folder pickers, and runs **one-click folder batch processing** in both the Web UI and CLI (`--v081-mode A` / `--v080-mode A` auto-discovers sidecars automatically).
   - **Bilingual UI (`EN` / `中文`)**: Instant language switching synced across both the 3D Face Painter and Local Web Studio.
 - **v0.8.0 A Reliability-First Support Engine**:
   - **Proven Birth Contacts & Safe Depth Ladder**: Runs printed-layer `seat_area()` proof on critical direct births, searches nearby solid seats when an exact seed is unprovable, and steps safely through `0.026 → 0.012 mm` penetration without piercing thin shells.
@@ -84,21 +96,21 @@ python scripts/face_painter.py
 
 ## Quick Start (CLI)
 
-### 1. Auto-Orient & Generate Supports (`v0.8.0 A`, Recommended)
+### 1. Auto-Orient & Generate Supports (`v0.8.1 A`, Recommended)
 
 ```bash
-# Single STL (Thin tier, recommended for miniatures)
+# Single STL (Thin tier, recommended for miniatures; use --v080-mode A for legacy v0.8.0 baseline)
 python scripts/auto_support_stl.py \
   --in path/to/miniature.stl \
   --out-dir outputs \
-  --v080-mode A \
+  --v081-mode A \
   --tier Thin
 
 # Batch process a directory of STLs (auto-discovers <model>.face_mask.json sidecars!)
 python scripts/auto_support_stl.py \
   --in path/to/stl_folder \
   --out-dir outputs \
-  --v080-mode A \
+  --v081-mode A \
   --tier Thin
 ```
 
@@ -108,34 +120,34 @@ python scripts/auto_support_stl.py \
 # Explicit face mask + strong sacrificial anchor preset (up to 0.42 mm / 0.075 mm depth)
 python scripts/auto_support_stl.py \
   --in path/to/model.stl --out-dir outputs \
-  --v080-mode A --face-mask path/to/model.face_mask.json --sacrificial-strength strong
+  --v081-mode A --face-mask path/to/model.face_mask.json --sacrificial-strength strong
 
 # Manual orientation (e.g., tilt a hatch/hull so its painted sacrificial underside faces down)
 python scripts/auto_support_stl.py \
   --in path/to/model.stl --out-dir outputs \
-  --v080-mode A --rx 48 --ry 0
+  --v081-mode A --rx 48 --ry 0
 
 # Protect a miniature's front face (use `=` for negative axis flags!)
 python scripts/auto_support_stl.py \
   --in path/to/hero.stl --out-dir outputs \
-  --v080-mode A --front-axis=-Y
+  --v081-mode A --front-axis=-Y
 
 # Fine Epic-scale analysis / direct build-plate seating / optional sparse spacing
 python scripts/auto_support_stl.py \
   --in path/to/epic_mini.stl --out-dir outputs \
-  --v080-mode A --epic-scale --on-plate
+  --v081-mode A --epic-scale --on-plate
 
 # Ignore sidecar .face_mask.json files during batch CLI runs
 python scripts/auto_support_stl.py \
   --in path/to/stl_folder --out-dir outputs \
-  --v080-mode A --no-sidecar-masks
+  --v081-mode A --no-sidecar-masks
 ```
 
 ---
 
 ## Natural-Language LLM Control
 
-All interactive interfaces (`web_app.py`, `face_painter.py`, `cli_chat.py`, `mcp_server.py`) share the deterministic **`v0.8.0 A`** tool engine (`src/mini_support/agent_tools.py`) and enforce the same `PASS / REVIEW / FAIL` audit gate.
+All interactive interfaces (`web_app.py`, `face_painter.py`, `cli_chat.py`, `mcp_server.py`) share the deterministic **`v0.8.1 A`** tool engine (`src/mini_support/agent_tools.py`) and enforce the same `PASS / REVIEW / FAIL` audit gate.
 
 ### 1. Local Web Studio (Zero External Dependencies, Bilingual `EN` / `中文`)
 
@@ -179,7 +191,7 @@ Add `scripts/mcp_server.py` to your MCP client configuration (see [`integrations
 Exposed tools (also exported as OpenAI Function Calling JSON in [`integrations/openai_tools.json`](./integrations/openai_tools.json) with [`integrations/SYSTEM_PROMPT.md`](./integrations/SYSTEM_PROMPT.md)):
 1. `inspect_model` — triangle count and bounding-box dimensions
 2. `recommend_orientation` — 2-stage spherical orientation rankings (including `inverted_recommendations`)
-3. `generate_supports` — run `v0.8.0 A` engine (with optional `face_mask_path`, `sacrificial_strength`, `epic_scale`, `sparse`, `on_plate`) + audit + `.chitubox` / `.stl` export
+3. `generate_supports` — run `v0.8.1 A` engine (with optional `face_mask_path`, `sacrificial_strength`, `epic_scale`, `sparse`, `on_plate`) + audit + `.chitubox` / `.stl` export
 4. `adjust_last_supports` — iteratively flip, tilt, rescale tips/spacing, toggle/tune trusses, or change Z-lift while preserving bound face masks
 5. `list_outputs` — list generated projects and metrics from the current session
 
@@ -187,11 +199,11 @@ Exposed tools (also exported as OpenAI Function Calling JSON in [`integrations/o
 
 ## Outputs & Engineering Audit
 
-For a normal passing/review run in CLI (`--v080-mode A --tier Thin`), each STL generates:
+For a normal passing/review run in CLI (`--v081-mode A --tier Thin`), each STL generates:
 
-- `<stem>_thin_selective_dogleg_truss_v080A.chitubox` (or `*_plate.chitubox` when `--on-plate`) — Native CHITUBOX project.
-- `<stem>_thin_selective_dogleg_truss_v080A.stl` — Combined model + support preview mesh (unless `--no-export-stl`).
-- `<stem>_thin_selective_dogleg_truss_v080A.report.json` — Full engineering audit report (`island_audit`, `engineering_audit`, `mask_contacts`, `small_birth_windows`, `corridor_audit`, and `orientation`).
+- `<stem>_thin_selective_dogleg_truss_v081A.chitubox` (or `*_plate.chitubox` when `--on-plate`) — Native CHITUBOX project.
+- `<stem>_thin_selective_dogleg_truss_v081A.stl` — Combined model + support preview mesh (unless `--no-export-stl`).
+- `<stem>_thin_selective_dogleg_truss_v081A.report.json` — Full engineering audit report (`island_audit`, `engineering_audit`, `mask_contacts`, `shallow_rod_coverage`, `rapid_birth_audit`, `small_birth_windows`, `corridor_audit`, and `orientation`).
 - Plus `batch_*_summary.json` for CLI / Web batch runs.
 
 > **Zero-Silent-Drop Policy**: If `support_report.island_audit.passed` is `false` or `support_report.engineering_audit.status == "FAIL"`, **all entry points (CLI, Web, Face Painter, CLI Chat, MCP)** write only the diagnostic `.report.json` and block `.chitubox` export unless `allow_unanchored_islands` is explicitly enabled for inspection.
@@ -208,7 +220,7 @@ src/mini_support/
 ├── analysis/       # Read-only .lys corpus parser and statistics utilities
 ├── web/            # Offline WebGL2 3D Face Painter (index.html, painter.js, viewport.js, geometry.js, mesh-worker.js, service.py)
 ├── generator/      # Core deterministic support engine:
-│   ├── config.py             # Versioned immutable presets (v0.6 -> v0.8.0 A)
+│   ├── config.py             # Versioned immutable presets (v0.6 -> v0.8.1 A)
 │   ├── face_mask.py          # Raw-STL RLE sacrificial/protected face mask schema & sidecar helpers
 │   ├── orientation_advisor.py# 2-stage spherical orientation optimizer
 │   ├── epic.py               # Pedestal detection & bed-constrained poses
@@ -228,12 +240,13 @@ src/mini_support/
 │   ├── coverage_audit.py     # Same-skin front coverage, birth-edge & supply-drop audits
 │   ├── local_repair.py       # Transactional local re-planning
 │   ├── structure.py          # Spatial support index, arm & truss collision rules
+│   ├── v081.py               # Anisotropic slender sampling, shallow rod tracks & rapid birth paths
 │   └── pipeline.py           # End-to-end deterministic generation pipeline
-├── agent_tools.py  # Stateful v0.8.0 A tool session for Chat / Web / Face Painter / MCP
+├── agent_tools.py  # Stateful v0.8.1 A tool session for Chat / Web / Face Painter / MCP
 └── llm_client.py   # Zero-dependency OpenAI-compatible tool-calling client
 scripts/            # auto_support_stl.py, face_painter.py, web_app.py, cli_chat.py, mcp_server.py
 integrations/       # OpenAI tool schemas, system prompt, and MCP config example
-tests/              # 425+ deterministic unit & regression tests
+tests/              # 438+ deterministic unit & regression tests
 ```
 
 ---

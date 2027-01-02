@@ -17,17 +17,17 @@ import numpy as np
 
 from .formats.chitubox_writer import export_chitubox_to_stl, write_chitubox_from_triangles
 from .formats.stl import parse_stl_triangles, read_stl_triangles, write_stl_triangles
-from .generator.config import SupportTierConfig, build_v075_config, build_v080_config
+from .generator.config import SupportTierConfig, build_v075_config, build_v081_config
 from .generator.epic import detect_epic
 from .generator.face_mask import FaceMask, load_face_mask, validate_face_mask
 from .generator.orientation_advisor import OrientationCandidate, recommend_orientations
 from .generator.pipeline import generate_deterministic_supports
 
 
-SYSTEM_PROMPT = """你是「微缩棋子 SLA/MSLA 智能支撑工艺工程师」（mini-support v0.8.0）。
-你连接了本地确定性光固化物理打支撑引擎（默认 v0.8.0 A），支持直接读取用户本地的 `.stl` 文件，运行两阶段球面离型姿态推荐、生成带工程审计与无交叉 3D Warren 桁架连杆的支撑，并输出原生 `.chitubox` 工程文件供 CHITUBOX 打开微调和切片。
+SYSTEM_PROMPT = """你是「微缩棋子 SLA/MSLA 智能支撑工艺工程师」（mini-support v0.8.1）。
+你连接了本地确定性光固化物理打支撑引擎（默认 v0.8.1 A），支持直接读取用户本地的 `.stl` 文件，运行两阶段球面离型姿态推荐、生成带工程审计与无交叉 3D Warren 桁架连杆的支撑，并输出原生 `.chitubox` 工程文件供 CHITUBOX 打开微调和切片。
 
-## 核心规则与参数知识（v0.8.0 A）
+## 核心规则与参数知识（v0.8.1 A）
 - 选面与朝向分离。已在工作台绑定的选面会自动应用，也可指定 face_mask_path 指向对应原始 STL 的 .face_mask.json。不要推测面索引。保护面尖端上限 0.18 mm。
 - sacrificial_strength 默认沿用选面文件，medium 用于常规牺牲面，用户要求强化时才用 strong。epic_scale 省略时自动识别，可显式开关。sparse 默认关闭。贴板用 on_plate 或 z_lift_mm=0。手填角度才允许倒挂。
 - 两档预设：
@@ -102,7 +102,7 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "generate_supports",
-            "description": "Generate deterministic v0.8.0 A physics supports + 3D Warren truss bracing from a local .stl, run engineering audit, and write a native .chitubox project (blocked on audit FAIL unless allow_unanchored_islands=true).",
+            "description": "Generate deterministic v0.8.1 A physics supports + 3D Warren truss bracing from a local .stl, run engineering audit, and write a native .chitubox project (blocked on audit FAIL unless allow_unanchored_islands=true).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -113,7 +113,7 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "ry_deg": {"type": "number", "description": "Optional Y rotation in degrees (auto-recommended if omitted)"},
                     "z_lift_mm": {"type": "number", "default": 5.0, "description": "Lift height above build plate in mm"},
                     "front_axis": {"type": "string", "default": "none"},
-                    "allow_invert": {"type": "boolean", "default": False, "description": "Legacy option. Only explicit manual angles permit inversion in v0.8.0."},
+                    "allow_invert": {"type": "boolean", "default": False, "description": "Legacy option. Only explicit manual angles permit inversion in v0.8.1."},
                     "allow_unanchored_islands": {"type": "boolean", "default": False, "description": "Diagnostic override: export .chitubox even if engineering/island audit returns FAIL"},
                     "out_dir": {"type": "string", "description": "Optional output folder (defaults to workspace outputs/)"},
                     "tip_scale": {"type": "number", "default": 1.0, "description": "Multiply all tip diameters (e.g. 0.85 thinner, 1.15 thicker)"},
@@ -177,7 +177,7 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 def build_config_with_overrides(tier: str, overrides: dict[str, Any]) -> SupportTierConfig:
     legacy = overrides.get("_legacy_dispatch", False)
-    base = build_v075_config(tier, "A") if legacy else build_v080_config(
+    base = build_v075_config(tier, "A") if legacy else build_v081_config(
         tier, "A", epic_scale=bool(overrides.get("epic_scale")),
         on_plate=bool(overrides.get("on_plate") or overrides.get("z_lift_mm") == 0),
         sparse=bool(overrides.get("sparse")),
@@ -397,7 +397,7 @@ class SupportAgentSession:
                 combined = np.concatenate(parts)
                 combined[:, :, 2] -= min_z
                 stl_out = out_path.with_suffix(".stl")
-                write_stl_triangles(stl_out, combined, header_text="mini-support v0.8.0 plate")
+                write_stl_triangles(stl_out, combined, header_text="mini-support v0.8.1 plate")
             else:
                 print_warning = "No exportable standalone supports."
             exported = bool(project or stl_out)

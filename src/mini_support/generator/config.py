@@ -538,3 +538,20 @@ def build_v080_config(tier="Thin", mode="A", *, epic_scale=False, on_plate=False
                       thin_edge_spacing_mm=cfg.thin_edge_spacing_mm*1.2,
                       min_spacing_mm=cfg.min_spacing_mm*1.1)
     return cfg
+
+
+@dataclass(frozen=True)
+class V081Config(V080Config):
+    enable_slender_sampling: bool = True
+    enable_shallow_rod_coverage: bool = True
+    enable_rapid_birth: bool = True
+    enable_epic_shallow_sacrificial: bool = True
+
+
+def build_v081_config(tier="Thin", mode="A", *, epic_scale=False, on_plate=False,
+                      sparse=False, sacrificial_strength="medium") -> V081Config:
+    if mode != "A":
+        raise ValueError("v0.8.1 only specifies variant A")
+    base = build_v080_config(tier, mode, epic_scale=epic_scale, on_plate=on_plate,
+                             sparse=sparse, sacrificial_strength=sacrificial_strength)
+    return replace(V081Config(**vars(base)), generator_version="0.8.1")

@@ -56,7 +56,7 @@
     "type": "function",
     "function": {
       "name": "generate_supports",
-      "description": "Generate deterministic v0.8.0 A physics supports + 3D Warren truss bracing from a local .stl, run engineering audit, and write a native .chitubox project (blocked on audit FAIL unless allow_unanchored_islands=true).",
+      "description": "Generate deterministic v0.8.1 A physics supports + 3D Warren truss bracing from a local .stl, run engineering audit, and write a native .chitubox project (blocked on audit FAIL unless allow_unanchored_islands=true).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -119,7 +119,7 @@
           "allow_invert": {
             "type": "boolean",
             "default": false,
-            "description": "Legacy option. Only explicit manual angles permit inversion in v0.8.0."
+            "description": "Legacy option. Only explicit manual angles permit inversion in v0.8.1."
           },
           "allow_unanchored_islands": {
             "type": "boolean",

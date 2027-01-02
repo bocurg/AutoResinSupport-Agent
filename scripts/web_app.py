@@ -74,7 +74,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <aside>
   <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;">
     <div>
-      <h1>mini-support <span class="badge">v0.8.0</span></h1>
+      <h1>mini-support <span class="badge">v0.8.1</span></h1>
       <div id="subTitle" style="font-size:12px;color:var(--muted);margin-top:4px;">确定性光固化物理 + 3D 桁架连杆 · 原生 .chitubox</div>
     </div>
     <button id="langBtn" class="sec-btn" style="padding:4px 9px;font-size:11px;flex-shrink:0;" onclick="toggleLang()">EN</button>
@@ -531,7 +531,7 @@ def make_handler(agent: ConversationalSupportAgent) -> type[BaseHTTPRequestHandl
         if not candidates:
             raise ValueError("文件夹中没有符合条件的 STL 模型" if not only_masked else "该文件夹内没有已保存有效选面文件(.face_mask.json)的模型")
         out_raw = body.get("out_dir")
-        out_dir = local_dir(out_raw, create=True) if out_raw else (folder / "supported_v080")
+        out_dir = local_dir(out_raw, create=True) if out_raw else (folder / "supported_v081")
         out_dir.mkdir(parents=True, exist_ok=True)
         known_files.add(out_dir.resolve())
         tier = str(body.get("tier") or "Thin")
